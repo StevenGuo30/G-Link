@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[2]
 DIST = Path(os.environ.get("GLINK_DIST_DIR", ROOT / "dist"))
 APP = DIST / "G-Link.app/Contents/MacOS/G-Link"
 OUTPUT = ROOT / "docs/assets/demos"
-FPS = 10
+FPS = 4
 
 
 def animate(frames, destination, width, temporary):
@@ -36,8 +36,8 @@ def animate(frames, destination, width, temporary):
     staged = temporary / destination.name
     subprocess.run(args + ["-filter_complex_threads", "1", "-filter_complex", ";".join(filters),
                            "-map", "[out]", "-an", "-loop", "0", str(staged)], check=True)
-    if staged.stat().st_size > 8_000_000:
-        raise SystemExit(f"Preview exceeds 8 MB: {destination.name}")
+    if staged.stat().st_size > 2_500_000:
+        raise SystemExit(f"Preview exceeds 2.5 MB: {destination.name}")
     os.replace(staged, destination)
     print(f"Created {destination.relative_to(ROOT)} ({destination.stat().st_size / 1_000_000:.2f} MB)", flush=True)
 
@@ -58,7 +58,7 @@ def main():
             subprocess.run([str(APP), "--render-previews", str(directory), "--preview-city", str(city)], check=True)
             cities.append(directory)
         animate([city / f"connection-{state}.png" for city in cities for state in ("on", "off")],
-                OUTPUT / "connection.gif", 880, temporary)
+                OUTPUT / "connection.gif", 800, temporary)
 
 
 if __name__ == "__main__":

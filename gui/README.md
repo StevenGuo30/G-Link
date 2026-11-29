@@ -3,9 +3,8 @@
 **连接这件事，简单一点就好。**
 
 面向日常使用的 macOS 系统代理小应用。第一次导入配置，以后只需开启、关闭。
-SwiftUI 原生界面，城市建筑插画背景，每次启动随机更换城市。开启时切换为深蓝光晕，关闭时恢复浅冰蓝。
 
-![G-Link：上海、深圳、芝加哥、纽约依次展示已连接与未连接状态](../docs/assets/demos/connection.gif)
+![G-Link 使用演示](../docs/assets/demos/connection.gif)
 
 ## 可以做什么
 
@@ -81,8 +80,6 @@ python3 gui/tests/artifacts.py
 
 自检不改动系统代理。引擎测试使用临时配置和本机 HTTP 服务；实际管理员授权、不同网络服务以及目标应用联网，
 仍需要在目标 Mac 验证。
-
-构建后预览：`bash gui/scripts/design-preview.sh && open "dist/G-Link 设计预览.app"`。
 
 ## 目录
 
