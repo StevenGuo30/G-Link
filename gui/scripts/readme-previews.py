@@ -58,7 +58,7 @@ def main():
             subprocess.run([str(APP), "--render-previews", str(directory), "--preview-city", str(city)], check=True)
             cities.append(directory)
         animate([city / f"connection-{state}.png" for city in cities for state in ("on", "off")],
-                OUTPUT / "connection.gif", 800, temporary)
+                OUTPUT / "usage.gif", 800, temporary)
 
 
 if __name__ == "__main__":

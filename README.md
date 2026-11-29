@@ -4,7 +4,7 @@
 
 面向日常使用的 macOS 系统代理小应用。第一次导入配置，以后只需开启、关闭。
 
-![G-Link 使用演示](docs/assets/demos/connection.gif)
+![G-Link 使用演示](docs/assets/demos/usage.gif)
 
 ## 可以做什么
 
