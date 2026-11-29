@@ -10,6 +10,7 @@ enum DiagnosticStatus: String, Codable {
 enum ProbePath: String, Codable { case direct, proxy }
 enum ProbeTarget: String, Codable { case apple, gstatic, cloudflare, test }
 enum DiagnosticStage: String, Codable { case dns, connection, tls, transfer, unknown }
+enum DiagnosticGapReason: String, Codable { case sleep, wake, engineConnection, poll, logStream }
 
 // Deliberately no arbitrary message, address, tag, path, URL or configuration field.
 struct DiagnosticRecord: Codable {
@@ -20,6 +21,7 @@ struct DiagnosticRecord: Codable {
     var path: ProbePath?
     var target: ProbeTarget?
     var stage: DiagnosticStage?
+    var gapReason: DiagnosticGapReason?
     var numbers: [String: Int64] = [:]
 
     static let numberKeys: Set<String> = ["node", "previous", "group", "active", "count", "down", "up", "connections", "duration_ms", "connection_ms", "local_dns_ms", "tls_ms", "first_byte_ms", "http_status", "bytes", "interval_seconds", "tolerance_ms", "interrupts", "dropped", "build"]
@@ -31,11 +33,12 @@ struct DiagnosticRecord: Codable {
     static func classify(_ raw: String) -> DiagnosticStatus {
         let value = raw.lowercased()
         if value.contains("timeout") || value.contains("deadline exceeded") { return .timeout }
-        if value.contains("dns") || value.contains("resolve") { return .dns }
         if value.contains("refused") { return .refused }
         if value.contains("reset") || value.contains("broken pipe") || value.contains("unexpected eof") { return .reset }
         if value.contains("tls") || value.contains("certificate") { return .tls }
         if value.contains("cancel") { return .cancelled }
+        // Keep the failure cause distinct from the DNS stage of an operation.
+        if value.contains("dns") || value.contains("resolve") { return .dns }
         return .other
     }
     static func stage(_ raw: String) -> DiagnosticStage {
@@ -51,6 +54,7 @@ struct DiagnosticRecord: Codable {
 actor DiagnosticStore {
     let directory: URL
     private let session = UUID()
+    private let build: Int64
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
     private let limitScale: Int
@@ -60,8 +64,9 @@ actor DiagnosticStore {
     private var dropped = 0
     private let fm = FileManager.default
 
-    init(paths: AppPaths, limitScale: Int = 1_048_576) {
+    init(paths: AppPaths, limitScale: Int = 1_048_576, build: Int64 = Int64(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0") ?? 0) {
         directory = paths.logs; self.limitScale = limitScale
+        self.build = max(0, build)
         encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601; encoder.outputFormatting = [.sortedKeys]
         decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
     }
@@ -116,6 +121,7 @@ actor DiagnosticStore {
         do {
             try prepare(); try prune(now: value.at)
             var record = value.sanitized; record.session = session
+            record.numbers["build"] = build
             let data = try encoder.encode(record) + Data([10])
             guard data.count <= 4096 else { dropped += 1; return false }
             let stem: String, cap: Int
@@ -175,10 +181,11 @@ actor DiagnosticStore {
         let incidents = try records(stems: [("incident", 3)], since: Date().addingTimeInterval(-7 * 86400), byteLimit: 4 * 1_048_576)
         let recent = try records(stems: [("app", 5), ("engine", 5), ("samples", 5)], since: Date().addingTimeInterval(-86400), byteLimit: 4 * 1_048_576)
         struct Report: Encodable {
-            let schema = 1
+            let schema = 2
             let created: Date
             let appVersion: String
-            let notes = "仅含本机诊断统计与节点代号，不含服务器地址、配置、凭据或浏览网址。测试站正常不代表视频 CDN 正常；零流量不等于卡顿。节点变化为观察时间，非精确切换时间；active 表示默认出站链，不保证每个请求都走该链。connection_ms 包含连接及握手，不能拆解为中转各段延迟；local_dns_ms 仅记录直连本机解析。GUI 未运行时不采集。"
+            let currentSession: UUID
+            let notes = "仅含本机诊断统计与节点代号，不含服务器地址、配置、凭据或浏览网址。appVersion 是导出时版本，历史记录按 session 和 build 区分；旧记录缺少 build，0 表示未知。incidents 与 recent 可能重复，应先去重。测试站正常不代表视频 CDN 正常；零流量不等于卡顿。节点变化为观察时间，非精确切换时间；active 表示默认出站链，不保证每个请求都走该链。connection_ms 包含连接及握手，不能拆解为中转各段延迟；local_dns_ms 仅记录直连本机解析。引擎错误是分类计数，时间为汇总时间，dns 不代表已确定根因。GUI 未运行时不采集。"
             let collectionAvailable: Bool
             let droppedRecords: Int
             let collectingAfterIncident: Bool
@@ -186,7 +193,7 @@ actor DiagnosticStore {
             let recent: [DiagnosticRecord]
         }
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
-        let data = try encoder.encode(Report(created: Date(), appVersion: version.filter { "0123456789.".contains($0) }, collectionAvailable: available, droppedRecords: dropped, collectingAfterIncident: pendingUntil.map { $0 > Date() } ?? false, incidents: incidents, recent: recent))
+        let data = try encoder.encode(Report(created: Date(), appVersion: version.filter { "0123456789.".contains($0) }, currentSession: session, collectionAvailable: available, droppedRecords: dropped, collectingAfterIncident: pendingUntil.map { $0 > Date() } ?? false, incidents: incidents, recent: recent))
         guard data.count <= 10 * 1_048_576 else { throw LinkError.message("报告超过大小限制，请稍后重试。") }
         return data
     }

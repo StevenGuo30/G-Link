@@ -45,7 +45,7 @@ gui/.build/sparkle/bin/generate_keys --account YourProject
 3. 打包并签名。`GLINK_DIST_DIR` 可指向独立目录，避免覆盖正在运行的应用。
 
 ```bash
-export GLINK_DIST_DIR="$PWD/dist/v0.1.8"
+export GLINK_DIST_DIR="$PWD/dist/v0.1.9"
 bash gui/scripts/build.sh
 python3 gui/tests/engine.py
 python3 gui/tests/connection-policy.py
@@ -53,7 +53,7 @@ python3 gui/tests/diagnostics.py
 python3 gui/tests/updates.py
 bash gui/scripts/package.sh public
 bash gui/scripts/package.sh update
-cp "$GLINK_DIST_DIR/G-Link-公开应用.zip" "$GLINK_DIST_DIR/G-Link-v0.1.8-macOS.zip"
+cp "$GLINK_DIST_DIR/G-Link-公开应用.zip" "$GLINK_DIST_DIR/G-Link-v0.1.9-macOS.zip"
 python3 gui/scripts/update-feed.py --notes /path/to/release-notes.txt \
   --delta-from /path/to/previous-release/G-Link.app
 python3 gui/scripts/export-public.py
@@ -142,3 +142,17 @@ Sparkle 会因此跳过增量更新。构建脚本现固定使用公开应用资
 参考：[Sparkle 接入文档](https://sparkle-project.org/documentation/)、
 [发布更新](https://sparkle-project.org/documentation/publishing/)。
 [增量更新与权限要求](https://sparkle-project.org/documentation/delta-updates/)。
+
+## 0.1.9 诊断体验与报告
+
+诊断窗口默认只展示记录卡顿、检查连接和导出报告；后台检查开关与原始内容预览收入「更多选项」。
+移除容量、保留期限与采样策略等实现说明，导出仍由用户手动发起。
+测试请求全部成功但任一请求总耗时达到 2 秒时，显示「测试网站可访问，响应较慢」。
+这是小请求的响应时间提示，不是带宽测速、视频质量保证或故障定位结论；慢响应本身不触发失败退避。
+
+报告 schema 2 增加 currentSession，新记录的 numbers.build 写入采集时构建号。
+旧记录不补写新版本号；顶层 appVersion 仅代表导出版本。recent 与 incidents 可能包含同一条记录，分析需去重。
+captureGap 的 gapReason 区分 sleep、wake、engineConnection、poll、logStream。
+唤醒后重新建立流量采样基线，避免将跨休眠的累计流量解释为持续速率。
+DNS 阶段错误优先保留超时、拒绝、重置、TLS 或取消的具体分类，不保留域名和原始错误文字。
+这些改动不重启代理、不清理用户连接、不改变 DNS、路由或选节点策略。

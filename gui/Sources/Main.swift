@@ -78,19 +78,27 @@ func runEngineTest(root: URL, port: Int, target: String) throws {
 @MainActor func renderPreviews(to directory: URL, city: Int = 1) throws {
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     if CommandLine.arguments.contains("--diagnostics") {
-        let model = AppModel(preview: .on)
-        model.checkResult = DiagnosticConclusion.normal.rawValue
-        model.reportMessage = "已保存最近现场，接下来两分钟会继续记录。可随时导出报告。"
-        // Native macOS buttons/switches need AppKit rendering, not ImageRenderer placeholders.
-        let host = NSHostingView(rootView: DiagnosticsView(model: model))
-        host.appearance = NSAppearance(named: .aqua)
-        host.setFrameSize(host.fittingSize); host.layoutSubtreeIfNeeded()
-        guard let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else {
-            throw LinkError.message("无法生成诊断界面预览")
+        for name in ["diagnostics", "diagnostics-options", "diagnostics-checking", "diagnostics-slow", "diagnostics-off"] {
+            let model = AppModel(preview: name == "diagnostics-off" ? .off : .on)
+            if name == "diagnostics" {
+                model.checkResult = DiagnosticConclusion.normal.rawValue
+                model.reportMessage = "已记录卡顿，可导出报告。"
+            } else if name == "diagnostics-options" {
+                model.reportPreview = "{\n  \"schema\": 2,\n  \"collectionAvailable\": true,\n  \"recent\": []\n}"
+            } else if name == "diagnostics-checking" { model.checking = true }
+            else if name == "diagnostics-slow" { model.checkResult = DiagnosticConclusion.slow.rawValue }
+            // Native macOS buttons/switches need AppKit rendering, not ImageRenderer placeholders.
+            let host = NSHostingView(rootView: DiagnosticsView(model: model, showOptions: name == "diagnostics-options"))
+            host.appearance = NSAppearance(named: .aqua)
+            host.setFrameSize(host.fittingSize); host.layoutSubtreeIfNeeded()
+            guard let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else {
+                throw LinkError.message("无法生成诊断界面预览")
+            }
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            guard let data = bitmap.representation(using: .png, properties: [:]) else { throw LinkError.message("无法保存诊断界面预览") }
+            try data.write(to: directory.appendingPathComponent(name + ".png"))
         }
-        host.cacheDisplay(in: host.bounds, to: bitmap)
-        guard let data = bitmap.representation(using: .png, properties: [:]) else { throw LinkError.message("无法保存诊断界面预览") }
-        try data.write(to: directory.appendingPathComponent("diagnostics.png")); return
+        return
     }
     for (name, state, page, step) in [
         ("connection-off", LinkState.off, Page.connection, 1),

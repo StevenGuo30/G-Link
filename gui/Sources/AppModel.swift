@@ -28,6 +28,7 @@ private enum BackdropSession {
     @Published var reportMessage: String?
     @Published var reportPreview: String?
     @Published var exportingReport = false
+    @Published var recordingIncident = false
     @Published var backgroundDiagnostics = UserDefaults.standard.object(forKey: "backgroundDiagnostics") as? Bool ?? true {
         didSet {
             guard !isPreview else { return }
@@ -171,10 +172,12 @@ private enum BackdropSession {
     }
     func cancelDiagnosis() { diagnosticID = UUID(); diagnosticTask?.cancel(); diagnosticTask = nil; checking = false }
     func markStutter() {
-        guard !isPreview else { return }
+        guard !isPreview, !recordingIncident else { return }
+        recordingIncident = true
         reportMessage = nil
         Task {
-            do { try await diagnostics.store.markIncident(); reportMessage = "已保存最近现场，接下来两分钟会继续记录。可随时导出报告。" }
+            defer { recordingIncident = false }
+            do { try await diagnostics.store.markIncident(); reportMessage = "已记录卡顿，可导出报告。" }
             catch { reportMessage = "暂时无法保存现场，请检查磁盘空间。" }
         }
     }
@@ -200,13 +203,13 @@ private enum BackdropSession {
                 let data = try await diagnostics.store.report()
                 let panel = NSSavePanel(); panel.allowedContentTypes = [.json]
                 panel.nameFieldStringValue = "G-Link-诊断报告.json"
-                panel.message = "报告不含节点地址、配置、凭据或浏览网址。保存后由你决定是否发送给维护者。"
+                panel.message = "保存后可将报告发给维护者。"
                 guard panel.runModal() == .OK, let destination = panel.url else { return }
                 try await Task.detached {
                     try data.write(to: destination, options: .atomic)
                     try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destination.path)
                 }.value
-                reportMessage = "报告已保存。请同时告诉维护者大致卡顿时间和视频网站。"
+                reportMessage = "报告已保存。反馈时请附上卡顿时间和视频网站。"
             } catch { reportMessage = "报告保存失败，请检查磁盘空间和保存位置。" }
         }
     }

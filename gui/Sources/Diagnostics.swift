@@ -104,16 +104,20 @@ final class NetworkProbe: NSObject, URLSessionDataDelegate, @unchecked Sendable 
 }
 
 enum DiagnosticConclusion: String {
-    case normal = "测试网站可访问，视频线路仍可能波动。"
-    case proxy = "代理路径出现波动，建议保存卡顿报告。"
-    case network = "直连与代理检测均有异常，暂不能确定原因。"
+    case normal = "测试网站可访问。"
+    case slow = "测试网站可访问，响应较慢。"
+    case proxy = "代理连接异常，可记录问题并导出报告。"
+    case network = "直连和代理连接均有异常。"
     case partial = "部分检测异常，建议稍后重试。"
     case unknown = "暂时无法完成检测。"
     static func evaluate(_ records: [DiagnosticRecord]) -> DiagnosticConclusion {
         let direct = records.filter { $0.path == .direct && $0.status != .cancelled }
         let proxy = records.filter { $0.path == .proxy && $0.status != .cancelled }
         guard !direct.isEmpty && !proxy.isEmpty else { return .unknown }
-        if records.allSatisfy({ $0.status == .ok }) { return .normal }
+        if records.allSatisfy({ $0.status == .ok }) {
+            // This is response time for tiny test requests, not video bandwidth or a ping RTT.
+            return records.contains { ($0.numbers["duration_ms"] ?? 0) >= 2000 } ? .slow : .normal
+        }
         if direct.contains(where: { $0.status == .ok }) && proxy.allSatisfy({ $0.status != .ok }) { return .proxy }
         if direct.allSatisfy({ $0.status != .ok }) && proxy.allSatisfy({ $0.status != .ok }) { return .network }
         return .partial
@@ -147,6 +151,7 @@ actor Diagnostics {
     private var droppedLines: Int64 = 0
     private var previousTraffic: (Int64, Int64)?
     private var previousTrafficTime: TimeInterval?
+    private var samplingEpoch = UUID()
     private var activeNode: Int?
     private var automaticRound = 0
     private var alternateTarget = false
@@ -175,9 +180,13 @@ actor Diagnostics {
         if !enabled && !manualCheck { inFlightProbes.forEach { $0.cancel() } }
     }
     func setSleeping(_ value: Bool) async {
+        guard asleep != value else { return }
         asleep = value
         if value { inFlightProbes.forEach { $0.cancel() } }
-        await store.append(DiagnosticRecord(kind: .captureGap, status: value ? .unavailable : .ok))
+        // A sample crossing sleep cannot be interpreted as a continuous transfer rate.
+        previousTraffic = nil; previousTrafficTime = nil
+        samplingEpoch = UUID()
+        await store.append(DiagnosticRecord(kind: .captureGap, status: value ? .unavailable : .ok, gapReason: value ? .sleep : .wake))
     }
     func record(_ kind: DiagnosticKind, _ status: DiagnosticStatus) async { await store.append(DiagnosticRecord(kind: kind, status: status)) }
     func setConnection(port: Int?, api: EngineAPI?) async {
@@ -188,7 +197,7 @@ actor Diagnostics {
         self.port = port; self.api = api; selections = [:]; previousTraffic = nil; previousTrafficTime = nil; activeNode = nil; counters = [:]
         guard let port else { return }
         let id = generation
-        await store.append(DiagnosticRecord(kind: .captureGap, status: api == nil ? .unavailable : .ok))
+        await store.append(DiagnosticRecord(kind: .captureGap, status: api == nil ? .unavailable : .ok, gapReason: .engineConnection))
         guard id == generation else { return }
         if let api {
             for settings in api.groups.values {
@@ -242,9 +251,10 @@ actor Diagnostics {
     }
     private func poll(api: EngineAPI, session: URLSession, generation id: UUID) async {
         guard id == generation && !asleep else { return }
+        let epoch = samplingEpoch
         do {
             let proxies = try await readJSON(api: api, path: "/proxies", session: session)["proxies"] as? [String: [String: Any]] ?? [:]
-            guard id == generation else { return }
+            guard id == generation && !asleep && epoch == samplingEpoch else { return }
             var visited: Set<String> = []
             var selected = api.final
             while let tag = selected, !visited.contains(tag) {
@@ -270,7 +280,7 @@ actor Diagnostics {
             }
             // Addresses/metadata in this response are never retained or serialized.
             let traffic = try await readJSON(api: api, path: "/connections", session: session)
-            guard id == generation else { return }
+            guard id == generation && !asleep && epoch == samplingEpoch else { return }
             let down = (traffic["downloadTotal"] as? NSNumber)?.int64Value ?? 0
             let up = (traffic["uploadTotal"] as? NSNumber)?.int64Value ?? 0
             let count = (traffic["connections"] as? [Any])?.count ?? 0
@@ -278,9 +288,10 @@ actor Diagnostics {
             if let previous = previousTraffic {
                 await store.append(DiagnosticRecord(kind: .traffic, numbers: ["down": max(0, down - previous.0), "up": max(0, up - previous.1), "connections": Int64(count), "duration_ms": Int64((now - (previousTrafficTime ?? now)) * 1000)]))
             }
+            guard id == generation && !asleep && epoch == samplingEpoch else { return }
             previousTraffic = (down, up); previousTrafficTime = now
         } catch {
-            if !Task.isCancelled && id == generation { await store.append(DiagnosticRecord(kind: .captureGap, status: .unavailable)) }
+            if !Task.isCancelled && id == generation { await store.append(DiagnosticRecord(kind: .captureGap, status: .unavailable, gapReason: .poll)) }
         }
         guard id == generation && !Task.isCancelled else { return }
         let counts = counters; counters = [:]
@@ -314,7 +325,7 @@ actor Diagnostics {
                 else if !oversized { oversized = true; droppedLines += 1; line.removeAll(keepingCapacity: true) }
             }
         } catch {
-            if !Task.isCancelled && id == generation { await store.append(DiagnosticRecord(kind: .captureGap, status: .unavailable)) }
+            if !Task.isCancelled && id == generation { await store.append(DiagnosticRecord(kind: .captureGap, status: .unavailable, gapReason: .logStream)) }
         }
     }
     private func automaticCheck(port: Int, generation id: UUID) async {
@@ -324,7 +335,7 @@ actor Diagnostics {
         if automaticRound < 0 { return }
         alternateTarget.toggle()
         let result = await check(port: port, full: false, alternate: alternateTarget)
-        if let result, result != .normal { automaticRound = -4 }
+        if let result, result != .normal && result != .slow { automaticRound = -4 }
     }
     func check(port: Int, full: Bool, alternate: Bool = false) async -> DiagnosticConclusion? {
         guard !checking else { return nil }; checking = true

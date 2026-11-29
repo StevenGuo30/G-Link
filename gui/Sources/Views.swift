@@ -217,7 +217,7 @@ struct HelpView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             helpCard("01", "第一次被 macOS 拦截？", "确认来源可信后，到“系统设置 → 隐私与安全”允许打开。")
-            helpCard("02", "网页打不开，或视频卡顿？", "打开“诊断与反馈”。视频卡顿时，先点“刚才视频卡了”保存现场。")
+            helpCard("02", "网页打不开，或视频卡顿？", "打开“诊断与反馈”，记录卡顿并导出报告。")
             helpCard("03", "上次异常退出，网络不通？", "重新打开G-Link，点击“恢复连接”，按系统提示确认。")
             HStack {
                 Text("G-Link \(model.appVersion)").font(.system(size: 12)).foregroundStyle(Palette.secondary)
@@ -229,7 +229,6 @@ struct HelpView: View {
                 PrimaryButton(title: "查看教程", symbol: "book") { model.openGuide() }
                 Button("诊断与反馈") { model.openLogs() }.buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(Palette.blue)
             }.padding(.top, 3)
-            Text("诊断记录仅保存在本机，可预览后自行导出。").font(.system(size: 10)).foregroundStyle(Palette.secondary)
         }
     }
     private func helpCard(_ number: String, _ title: String, _ description: String) -> some View {
@@ -246,41 +245,67 @@ struct HelpView: View {
 struct DiagnosticsView: View {
     @ObservedObject var model: AppModel
     @Environment(\.dismiss) private var dismiss
+    @State private var showOptions = false
+    init(model: AppModel, showOptions: Bool = false) {
+        self.model = model
+        _showOptions = State(initialValue: showOptions)
+    }
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: 20) {
             HStack {
                 Text("诊断与反馈").font(.system(size: 23, weight: .semibold))
                 Spacer()
                 Button("完成") { dismiss() }.keyboardShortcut(.cancelAction).foregroundStyle(Palette.blue)
             }
-            Text("视频卡顿时，先保存现场。检测结果用于排查，不代表视频网站一定流畅。")
-                .font(.system(size: 12)).foregroundStyle(Palette.secondary).fixedSize(horizontal: false, vertical: true)
-            HStack(spacing: 12) {
-                PrimaryButton(title: "刚才视频卡了", symbol: "flag") { model.markStutter() }.disabled(model.busy)
-                if model.checking {
-                    ProgressView().controlSize(.small)
-                    Button("取消检测") { model.cancelDiagnosis() }.foregroundStyle(Palette.blue)
-                } else {
-                    Button("诊断连接") { model.diagnose() }.foregroundStyle(Palette.blue).disabled(model.state != .on)
+            VStack(alignment: .leading, spacing: 14) {
+                Text("卡顿时记录一下，方便定位问题。")
+                    .font(.system(size: 12)).foregroundStyle(Palette.secondary)
+                HStack(spacing: 18) {
+                    PrimaryButton(title: model.recordingIncident ? "正在记录…" : "记录卡顿", symbol: "flag") { model.markStutter() }
+                        .disabled(model.busy || model.recordingIncident)
+                    if model.checking {
+                        ProgressView().controlSize(.small)
+                        Button("取消检查") { model.cancelDiagnosis() }.foregroundStyle(Palette.blue)
+                    } else {
+                        Button("检查连接") { model.diagnose() }.foregroundStyle(Palette.blue).disabled(model.state != .on)
+                    }
+                }.font(.system(size: 12, weight: .medium))
+                if let result = model.checkResult {
+                    Text(result).font(.system(size: 12)).foregroundStyle(Palette.secondary)
+                }
+                if let message = model.reportMessage {
+                    Text(message).font(.system(size: 12)).fixedSize(horizontal: false, vertical: true)
                 }
             }
-            if let result = model.checkResult { Text(result).font(.system(size: 12)).foregroundStyle(Palette.blue) }
-            if let message = model.reportMessage { Text(message).font(.system(size: 12)).fixedSize(horizontal: false, vertical: true) }
             Divider()
-            Toggle("开启期间进行轻量网络检查", isOn: $model.backgroundDiagnostics).font(.system(size: 12))
-            Text("约每两分钟访问测试网站；计量网络、低电量模式和休眠时暂停。不会后台下载大文件，也不会自动上传报告。")
-                .font(.system(size: 11)).foregroundStyle(Palette.secondary).fixedSize(horizontal: false, vertical: true)
             HStack {
-                Button("预览报告") { model.previewReport() }.foregroundStyle(Palette.blue)
-                Button("导出报告…") { model.exportReport() }.foregroundStyle(Palette.blue).disabled(model.exportingReport)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("诊断报告").font(.system(size: 13, weight: .semibold))
+                    Text("不含浏览记录，由你决定是否分享。")
+                        .font(.system(size: 11)).foregroundStyle(Palette.secondary)
+                }
                 Spacer()
+                Button(model.exportingReport ? "正在导出…" : "导出报告…") { model.exportReport() }
+                    .font(.system(size: 12, weight: .medium)).foregroundStyle(Palette.blue)
+                    .padding(.horizontal, 15).padding(.vertical, 10)
+                    .background(.white, in: RoundedRectangle(cornerRadius: 9))
+                    .overlay(RoundedRectangle(cornerRadius: 9).stroke(Palette.line))
+                    .disabled(model.exportingReport || model.recordingIncident)
             }
-            if let preview = model.reportPreview {
-                ScrollView { Text(preview).font(.system(size: 10, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
-                    .frame(height: 180).padding(10).background(.white, in: RoundedRectangle(cornerRadius: 8))
-            }
-            Text("记录最多 50 MiB，保留不超过 7 天。报告不含服务器地址、配置、凭据或浏览网址。")
-                .font(.system(size: 10)).foregroundStyle(Palette.secondary).fixedSize(horizontal: false, vertical: true)
-        }.padding(28).frame(width: 560).background(Palette.paper).foregroundStyle(Palette.ink).buttonStyle(.plain).preferredColorScheme(.light)
+            DisclosureGroup("更多选项", isExpanded: $showOptions) {
+                VStack(alignment: .leading, spacing: 12) {
+                    Toggle("连接时自动检查网络", isOn: $model.backgroundDiagnostics)
+                    Button(model.reportPreview == nil ? "预览报告内容" : "收起报告内容") {
+                        if model.reportPreview == nil { model.previewReport() } else { model.reportPreview = nil }
+                    }.foregroundStyle(Palette.blue)
+                    if let preview = model.reportPreview {
+                        ScrollView {
+                            Text(preview).font(.system(size: 10, design: .monospaced)).textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }.frame(height: 150).padding(10).background(.white, in: RoundedRectangle(cornerRadius: 8))
+                    }
+                }.padding(.top, 12).frame(maxWidth: .infinity, alignment: .leading)
+            }.font(.system(size: 11)).foregroundStyle(Palette.secondary)
+        }.padding(28).frame(width: 500).background(Palette.paper).foregroundStyle(Palette.ink).buttonStyle(.plain).preferredColorScheme(.light)
     }
 }

@@ -39,6 +39,22 @@ import Darwin
         let wrote = await fresh.append(DiagnosticRecord(kind: .operation))
         try expect(!wrote && (try String(contentsOf: protected, encoding: .utf8)) == "keep-recovery-record", "日志写入失败及符号链接不会影响恢复记录")
 
+        let historyPaths = AppPaths(root: root.appendingPathComponent("version-history"))
+        try historyPaths.prepare()
+        try FileManager.default.createDirectory(at: historyPaths.logs, withIntermediateDirectories: true)
+        let legacySession = UUID().uuidString
+        let legacy: [String: Any] = ["at": ISO8601DateFormatter().string(from: Date()), "session": legacySession, "kind": "appStarted", "numbers": [:]]
+        try (JSONSerialization.data(withJSONObject: legacy) + Data([10])).write(to: historyPaths.logs.appendingPathComponent("app-0.jsonl"))
+        let previousStore = DiagnosticStore(paths: historyPaths, build: 9)
+        await previousStore.append(DiagnosticRecord(kind: .appStarted))
+        let currentStore = DiagnosticStore(paths: historyPaths, build: 10)
+        await currentStore.append(DiagnosticRecord(kind: .appStarted, numbers: ["build": 999]))
+        let history = try JSONSerialization.jsonObject(with: await currentStore.report()) as! [String: Any]
+        let historyEvents = history["recent"] as! [[String: Any]]
+        try expect(historyEvents.count == 3 && historyEvents.contains { ($0["numbers"] as? [String: Int])?["build"] == 9 }, "升级后保留旧会话的版本归属")
+        try expect(historyEvents.contains { $0["session"] as? String == legacySession && ($0["numbers"] as? [String: Int])?["build"] == nil }, "旧版无版本号记录保持未知，不冒充新版本")
+        try expect(historyEvents.contains { $0["session"] as? String == history["currentSession"] as? String && ($0["numbers"] as? [String: Int])?["build"] == 10 }, "导出会话与当前构建明确标记，覆盖调用方伪造的构建号")
+
         let targetPort = Int(args[2])!, proxyPort = Int(args[3])!
         func endpoint(_ path: String) -> ProbeEndpoint { ProbeEndpoint(target: .test, url: URL(string: "http://127.0.0.1:\(targetPort)\(path)")!, expectedStatus: 204) }
         let direct = await NetworkProbe(endpoint: endpoint("/ok"), path: .direct, port: 9).run()
@@ -56,6 +72,11 @@ import Darwin
         try expect(cancelled.status == .cancelled && Date().timeIntervalSince(started) < 2, "取消检测立即取消网络请求")
         let bad = DiagnosticRecord(kind: .probe, status: .timeout, path: .proxy)
         try expect(DiagnosticConclusion.evaluate([direct, bad]) == .proxy, "只归因到代理路径，不断言中转服务器故障")
+        let delayedDirect = await NetworkProbe(endpoint: endpoint("/slow"), path: .direct, port: 9).run()
+        try expect(delayedDirect.status == .ok && DiagnosticConclusion.evaluate([delayedDirect, proxied]) == .slow, "请求成功但耗时较长时提示响应慢")
+        try expect(DiagnosticConclusion.evaluate([delayedDirect, bad]) == .proxy, "慢响应不会掩盖代理连接失败")
+        try expect(DiagnosticRecord.classify("dns: exchange failed: connection reset by peer") == .reset && DiagnosticRecord.stage("dns: exchange failed: connection reset by peer") == .dns, "DNS 阶段与连接重置原因分开记录")
+        try expect(DiagnosticRecord.classify("dns: exchange failed: context canceled") == .cancelled, "取消的 DNS 请求不归为未明 DNS 故障")
 
         let enginePaths = AppPaths(root: root.appendingPathComponent("引擎与日志 隔离测试"))
         let engine = Engine(paths: enginePaths, executable: URL(fileURLWithPath: args[4]))
@@ -86,11 +107,25 @@ import Darwin
             _ = try command("/usr/bin/curl", ["-q", "--noproxy", "", "--proxy", "http://127.0.0.1:\(enginePort)", "--max-time", "2", "-s", "http://PRIVATE-BROWSING.example.invalid/"])
         }
         try await Task.sleep(nanoseconds: 5_500_000_000)
+        func trafficCount(_ data: Data) throws -> Int {
+            let report = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+            return (report["recent"] as! [[String: Any]]).filter { $0["kind"] as? String == "traffic" }.count
+        }
+        let beforeSleep = try trafficCount(await diagnostics.store.report())
+        await diagnostics.setSleeping(true)
+        await diagnostics.setSleeping(true)
+        try await Task.sleep(nanoseconds: 5_500_000_000)
+        try expect(try trafficCount(await diagnostics.store.report()) == beforeSleep, "休眠期间暂停流量采样")
+        await diagnostics.setSleeping(false)
+        try await Task.sleep(nanoseconds: 5_500_000_000)
+        try expect(try trafficCount(await diagnostics.store.report()) == beforeSleep, "唤醒首轮重新建立基线，不把跨休眠累计量当作网速")
         await diagnostics.setConnection(port: nil, api: nil)
         let exported = try await diagnostics.store.report()
         let text = String(decoding: exported, as: UTF8.self)
         let exportedObject = try JSONSerialization.jsonObject(with: exported) as! [String: Any]
         let events = exportedObject["recent"] as! [[String: Any]]
+        let gaps = events.filter { $0["kind"] as? String == "captureGap" }
+        try expect(gaps.filter { $0["gapReason"] as? String == "sleep" }.count == 1 && gaps.filter { $0["gapReason"] as? String == "wake" }.count == 1 && gaps.contains { $0["gapReason"] as? String == "engineConnection" }, "休眠、唤醒和引擎连接分别标记，重复休眠通知不重复计数")
         let settings = events.filter { $0["kind"] as? String == "configuration" }.compactMap { $0["numbers"] as? [String: Int] }
         try expect(settings.count == 2 && settings.allSatisfy { $0["interrupts"] == 0 } && settings.contains { $0["interval_seconds"] == 180 && $0["tolerance_ms"] == 150 }, "脱敏报告记录实际生效的连接保持策略")
         try expect(text.contains("engineError"), "真实引擎错误流采集并聚合")
