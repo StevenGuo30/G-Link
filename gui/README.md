@@ -13,6 +13,7 @@ SwiftUI 原生界面，城市建筑插画背景，每次启动随机更换城市
 - 一键开启 HTTP / HTTPS / SOCKS 系统代理，关闭或退出时恢复原设置。
 - 菜单栏开关、连接检查、异常退出后的恢复入口。
 - 手动检查更新，下载验证后安装并重启，保留本机配置。
+- 视频卡顿现场记录、连接诊断和可预览的脱敏报告；本机日志自动覆盖，最多 50 MiB / 7 天。
 - 本机、局域网与 Tailscale 地址绕过代理。
 - 支持 Apple Silicon 和 Intel Mac，最低 macOS 13。
 
@@ -57,6 +58,10 @@ open dist/G-Link.app
 目录权限为 0700，配置及网络备份为 0600。异常退出后请重新打开应用，先恢复网络再删除数据或卸载。
 请先关闭其他系统代理管理器，再开启 G-Link。
 
+视频卡顿时，打开「帮助 → 诊断与反馈」，点击「刚才视频卡了」，再预览并导出报告。
+记录不含服务器地址、节点凭据或浏览网址，也不会自动上传。轻量网络检查默认在开启期间约每两分钟运行，可在诊断窗口关闭；更新检查仍完全手动。
+新引擎首次启动后会清理旧版两份原始日志；配置与代理恢复记录保留。GUI 未运行期间不采集，报告会标注采集空档。
+
 ## 打包与验证
 
 需要 Python 3 来打包、导出和运行 Python 测试。
@@ -65,6 +70,7 @@ open dist/G-Link.app
 bash gui/scripts/package.sh public
 python3 gui/scripts/export-public.py
 python3 gui/tests/engine.py
+python3 gui/tests/diagnostics.py
 python3 gui/tests/artifacts.py
 ```
 
@@ -88,7 +94,7 @@ python3 gui/tests/artifacts.py
 | `docs/` | 离线教程与配套素材 |
 | `bin/` | 官方 sing-box、校验值、许可证及对应版本源码 |
 
-问题反馈请说明系统版本、操作步骤和错误提示；不要附上节点凭据、完整配置或未检查的日志。
+问题反馈请说明卡顿时间、视频网站、操作步骤和错误提示，可附上预览过的诊断报告；不要发送节点凭据或完整配置。
 
 ## 许可证
 

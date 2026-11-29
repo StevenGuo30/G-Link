@@ -45,13 +45,14 @@ gui/.build/sparkle/bin/generate_keys --account YourProject
 3. 打包并签名。`GLINK_DIST_DIR` 可指向独立目录，避免覆盖正在运行的应用。
 
 ```bash
-export GLINK_DIST_DIR="$PWD/dist/v0.1.6"
+export GLINK_DIST_DIR="$PWD/dist/v0.1.7"
 bash gui/scripts/build.sh
 python3 gui/tests/engine.py
+python3 gui/tests/diagnostics.py
 python3 gui/tests/updates.py
 bash gui/scripts/package.sh public
 bash gui/scripts/package.sh update
-cp "$GLINK_DIST_DIR/G-Link-公开应用.zip" "$GLINK_DIST_DIR/G-Link-v0.1.6-macOS.zip"
+cp "$GLINK_DIST_DIR/G-Link-公开应用.zip" "$GLINK_DIST_DIR/G-Link-v0.1.7-macOS.zip"
 python3 gui/scripts/update-feed.py --notes /path/to/release-notes.txt
 python3 gui/scripts/export-public.py
 python3 gui/tests/artifacts.py
@@ -77,6 +78,20 @@ python3 gui/tests/artifacts.py
 用户取消、篡改清单、篡改安装包、真实替换重启及网络恢复失败阻止退出后重试。
 它不会读取私人节点或修改系统代理。真实管理员授权取消、Gatekeeper 与不同安装目录需在目标 Mac 验证。
 `gui/tests/artifacts.py` 另行验证签名、ZIP 解压后的框架符号链接，以及公开包不含私人配置。
+
+## 诊断的隐私与兼容边界
+
+从 0.1.7 起，原始导入配置仍为 `config.json`；启动时生成 0600 的 `engine-runtime.json`，
+仅覆盖引擎日志输出与本机诊断接口设置，不改变节点选择、路由或连接中断策略。
+接口只监听回环地址，使用每次引擎启动生成的随机认证，不加载或下载控制面板。
+正常运行不向文件或 GUI 管道写原始引擎日志，GUI 通过接口采集有限分类计数；采集停止不会关闭引擎。
+旧版 `config.json` 和新版运行配置启动的自有进程都必须能找回；恢复失败时保留配置、运行配置和恢复记录。
+
+`Logs/` 使用固定分片：应用 5×2 MiB、引擎分类 5×4 MiB、采样 5×1 MiB、现场 3×5 MiB，
+合计不超过 50 MiB，按容量和七天期限淘汰。首次成功启动新引擎才删除旧版两份原始日志。
+导出只重新编码枚举、时间、会话编号与白名单数值；拒绝任意错误文字、节点标签、域名、地址和配置内容。
+文件写入失败、轮换、超长响应、取消、符号链接、真实引擎错误流与旧进程找回均须回归。
+私享服务器采集与 SSH 部署资料保存在公开仓库外，不进入源码白名单、应用、OTA 或 Release。
 
 参考：[Sparkle 接入文档](https://sparkle-project.org/documentation/)、
 [发布更新](https://sparkle-project.org/documentation/publishing/)。

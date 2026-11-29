@@ -59,10 +59,10 @@ try:
             return subprocess.run([str(driver), mode, str(state), str(helper), str(port), *args],
                                   env=env, check=True, timeout=30)
 
-        for record in ("valid", "missing", "corrupt", "stale"):
+        for record in ("valid", "missing", "corrupt", "stale", "legacy-missing"):
             state = Path(temp) / ("中断启动 " + record)
             port = free_port()
-            parent = subprocess.Popen([str(driver), "hold", str(state), str(helper), str(port)],
+            parent = subprocess.Popen([str(driver), "legacy-hold" if record == "legacy-missing" else "hold", str(state), str(helper), str(port)],
                                       env=env, stdout=subprocess.PIPE, text=True)
             try:
                 assert select.select([parent.stdout], [], [], 15)[0], "测试引擎启动超时"
@@ -74,8 +74,8 @@ try:
                 parent.wait(timeout=5)
                 os.kill(pid, 0)
                 metadata = state / "engine.json"
-                if record == "missing":
-                    metadata.unlink()
+                if record in ("missing", "legacy-missing"):
+                    metadata.unlink(missing_ok=True)
                 elif record == "corrupt":
                     metadata.write_text("{")
                 elif record == "stale":

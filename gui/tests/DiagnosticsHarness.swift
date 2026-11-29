@@ -1,0 +1,94 @@
+import Foundation
+import Darwin
+
+@main struct DiagnosticsHarness {
+    static func expect(_ condition: Bool, _ message: String) throws {
+        guard condition else { throw LinkError.message(message) }
+        print("PASS: " + message)
+    }
+    static func main() async throws {
+        let args = CommandLine.arguments
+        let root = URL(fileURLWithPath: args[1])
+        let paths = AppPaths(root: root)
+        try paths.prepare()
+        let store = DiagnosticStore(paths: paths, limitScale: 512)
+        for index in 0..<1500 {
+            await store.append(DiagnosticRecord(kind: index % 3 == 0 ? .engineError : index % 3 == 1 ? .traffic : .operation, status: .timeout, numbers: ["count": Int64(index), "private.example.invalid": 42]))
+        }
+        try await store.markIncident()
+        for _ in 0..<100 { await store.append(DiagnosticRecord(kind: .traffic, numbers: ["down": 1])) }
+        let files = try FileManager.default.contentsOfDirectory(at: paths.logs, includingPropertiesForKeys: [.fileSizeKey])
+        let total = try files.reduce(0) { try $0 + ($1.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0) }
+        try expect(total <= 50 * 512, "日志洪峰与故障快照总容量有界")
+        let report = try await store.report()
+        try expect(!String(decoding: report, as: UTF8.self).contains("private.example.invalid"), "未知字段在落盘前和导出时被丢弃")
+        let object = try JSONSerialization.jsonObject(with: report) as! [String: Any]
+        try expect(!(object["incidents"] as! [Any]).isEmpty, "卡顿现场立即落盘且可导出")
+        try expect((try FileManager.default.attributesOfItem(atPath: files[0].path)[.posixPermissions] as? Int) == 0o600, "诊断文件仅当前用户可读")
+        let old = paths.logs.appendingPathComponent("engine-4.jsonl")
+        try Data().write(to: old)
+        try FileManager.default.setAttributes([.creationDate: Date().addingTimeInterval(-8 * 86400)], ofItemAtPath: old.path)
+        let fresh = DiagnosticStore(paths: paths, limitScale: 512)
+        await fresh.append(DiagnosticRecord(kind: .operation))
+        try expect(!FileManager.default.fileExists(atPath: old.path), "超过七天的旧分片清理")
+        let protected = root.appendingPathComponent("network-backup.plist")
+        try Data("keep-recovery-record".utf8).write(to: protected)
+        let blocked = paths.logs.appendingPathComponent("app-0.jsonl")
+        try FileManager.default.removeItem(at: blocked)
+        try FileManager.default.createSymbolicLink(at: blocked, withDestinationURL: protected)
+        let wrote = await fresh.append(DiagnosticRecord(kind: .operation))
+        try expect(!wrote && (try String(contentsOf: protected, encoding: .utf8)) == "keep-recovery-record", "日志写入失败及符号链接不会影响恢复记录")
+
+        let targetPort = Int(args[2])!, proxyPort = Int(args[3])!
+        func endpoint(_ path: String) -> ProbeEndpoint { ProbeEndpoint(target: .test, url: URL(string: "http://127.0.0.1:\(targetPort)\(path)")!, expectedStatus: 204) }
+        let direct = await NetworkProbe(endpoint: endpoint("/ok"), path: .direct, port: 9).run()
+        try expect(direct.status == .ok, "直连检测显式绕过代理")
+        let proxied = await NetworkProbe(endpoint: ProbeEndpoint(target: .test, url: URL(string: "http://probe.example.invalid/ok")!, expectedStatus: 204), path: .proxy, port: proxyPort).run()
+        try expect(proxied.status == .ok, "代理检测确实经由指定代理，而非直连")
+        let oversized = await NetworkProbe(endpoint: endpoint("/large"), path: .direct, port: 9).run()
+        try expect(oversized.status == .oversized, "响应体超过限额主动停止")
+        let redirected = await NetworkProbe(endpoint: endpoint("/redirect"), path: .direct, port: 9).run()
+        try expect(redirected.status == .http, "不跟随重定向访问其他地址")
+        let task = Task { await NetworkProbe(endpoint: endpoint("/slow"), path: .direct, port: 9).run() }
+        try await Task.sleep(nanoseconds: 150_000_000)
+        let started = Date(); task.cancel()
+        let cancelled = await task.value
+        try expect(cancelled.status == .cancelled && Date().timeIntervalSince(started) < 2, "取消检测立即取消网络请求")
+        let bad = DiagnosticRecord(kind: .probe, status: .timeout, path: .proxy)
+        try expect(DiagnosticConclusion.evaluate([direct, bad]) == .proxy, "只归因到代理路径，不断言中转服务器故障")
+
+        let enginePaths = AppPaths(root: root.appendingPathComponent("引擎与日志 隔离测试"))
+        let engine = Engine(paths: enginePaths, executable: URL(fileURLWithPath: args[4]))
+        let enginePort = Int(args[5])!
+        let original: [String: Any] = [
+            "log": ["level": "info"],
+            "inbounds": [["type": "mixed", "listen": "127.0.0.1", "listen_port": enginePort]],
+            "outbounds": [["type": "socks", "tag": "PRIVATE-NODE-TAG", "server": "127.0.0.1", "server_port": 9]],
+            "route": ["final": "PRIVATE-NODE-TAG"]
+        ]
+        let originalData = try JSONSerialization.data(withJSONObject: original)
+        try enginePaths.save(originalData, to: enginePaths.config)
+        _ = try engine.start()
+        defer { try? engine.stop() }
+        try expect(try Data(contentsOf: enginePaths.config) == originalData, "诊断运行配置不改原始节点配置")
+        guard let api = engine.diagnosticAPI() else { throw LinkError.message("诊断 API 缺失") }
+        let unauthenticated = try command("/usr/bin/curl", ["-q", "--noproxy", "*", "-s", "-o", "/dev/null", "-w", "%{http_code}", "http://127.0.0.1:\(api.port)/proxies"])
+        try expect(unauthenticated.output == "401", "本机诊断接口拒绝无认证访问")
+        let diagnostics = Diagnostics(paths: enginePaths)
+        await diagnostics.begin(automatic: false)
+        await diagnostics.setConnection(port: enginePort, api: api)
+        try await Task.sleep(nanoseconds: 500_000_000)
+        for _ in 0..<5 {
+            _ = try command("/usr/bin/curl", ["-q", "--noproxy", "", "--proxy", "http://127.0.0.1:\(enginePort)", "--max-time", "2", "-s", "http://PRIVATE-BROWSING.example.invalid/"])
+        }
+        try await Task.sleep(nanoseconds: 5_500_000_000)
+        await diagnostics.setConnection(port: nil, api: nil)
+        let exported = try await diagnostics.store.report()
+        let text = String(decoding: exported, as: UTF8.self)
+        try expect(text.contains("engineError"), "真实引擎错误流采集并聚合")
+        try expect(!text.contains("PRIVATE-NODE-TAG") && !text.contains("PRIVATE-BROWSING") && !text.contains(api.secret) && !text.contains("127.0.0.1"), "真实错误报告不泄露节点、网址、地址与令牌")
+        try expect(engine.isRunning(), "停止采集不会停止代理引擎")
+        try expect(!FileManager.default.fileExists(atPath: enginePaths.log.path), "不再产生无上限原始引擎日志")
+        try engine.stop()
+    }
+}

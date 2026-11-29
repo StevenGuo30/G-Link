@@ -14,8 +14,15 @@ import Darwin
             "route": ["final": "direct"]
         ]
         try paths.save(JSONSerialization.data(withJSONObject: config), to: paths.config)
-        if mode == "hold" {
-            _ = try engine.start()
+        if mode == "hold" || mode == "legacy-hold" {
+            let legacy = Process()
+            if mode == "legacy-hold" {
+                legacy.executableURL = engine.executable
+                legacy.arguments = ["run", "-c", paths.config.path]
+                legacy.standardOutput = FileHandle.nullDevice; legacy.standardError = FileHandle.nullDevice
+                try legacy.run()
+                Thread.sleep(forTimeInterval: 0.5)
+            } else { _ = try engine.start() }
             guard let pid = engine.ownedPID() else { throw LinkError.message("启动后无法识别自己的进程") }
             print("READY \(pid)"); fflush(stdout)
             while true { Thread.sleep(forTimeInterval: 1) }

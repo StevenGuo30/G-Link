@@ -35,6 +35,8 @@ struct AppPaths {
     var backup: URL { root.appendingPathComponent("network-backup.plist") }
     var pid: URL { root.appendingPathComponent("engine.json") }
     var log: URL { root.appendingPathComponent("engine.log") }
+    var runtimeConfig: URL { root.appendingPathComponent("engine-runtime.json") }
+    var logs: URL { root.appendingPathComponent("Logs", isDirectory: true) }
     static var live: AppPaths {
         AppPaths(root: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("QingLink"))
     }
@@ -62,9 +64,19 @@ func command(_ executable: String, _ args: [String], timeout: TimeInterval = 15)
     let lifetime = CommandLifetime()
     DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
         lifetime.lock.lock(); defer { lifetime.lock.unlock() }
-        if !lifetime.finished && task.isRunning { task.terminate() }
+        if !lifetime.finished && task.isRunning {
+            task.terminate()
+            DispatchQueue.global().asyncAfter(deadline: .now() + 1) {
+                lifetime.lock.lock(); defer { lifetime.lock.unlock() }
+                if !lifetime.finished && task.isRunning { kill(task.processIdentifier, SIGKILL) }
+            }
+        }
     }
-    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+    var data = Data()
+    while let chunk = try? pipe.fileHandleForReading.read(upToCount: 8192), !chunk.isEmpty {
+        // Drain the pipe, but never retain unlimited validator/command output.
+        if data.count < 262_144 { data.append(chunk.prefix(262_144 - data.count)) }
+    }
     task.waitUntilExit()
     lifetime.lock.lock(); lifetime.finished = true; lifetime.lock.unlock()
     return CommandResult(status: task.terminationStatus, output: String(data: data, encoding: .utf8) ?? "")
@@ -75,6 +87,7 @@ func command(_ executable: String, _ args: [String], timeout: TimeInterval = 15)
 private struct EngineProcess {
     let pid: Int32
     let binary: String
+    let configuration: URL
 
     static func read(_ pid: Int32, config: URL) -> EngineProcess? {
         guard pid > 1 else { return nil }
@@ -109,9 +122,12 @@ private struct EngineProcess {
                   let value = String(bytes: bytes[offset..<end], encoding: .utf8) else { return nil }
             arguments.append(value); offset = end + 1
         }
-        guard arguments[1] == "run", arguments[2] == "-c", arguments[3].hasPrefix("/"),
-              URL(fileURLWithPath: arguments[3]).resolvingSymlinksInPath().standardizedFileURL == config.resolvingSymlinksInPath().standardizedFileURL else { return nil }
-        return EngineProcess(pid: pid, binary: binary)
+        guard arguments[1] == "run", arguments[2] == "-c", arguments[3].hasPrefix("/") else { return nil }
+        let actual = URL(fileURLWithPath: arguments[3]).resolvingSymlinksInPath().standardizedFileURL
+        let legacy = config.resolvingSymlinksInPath().standardizedFileURL
+        let runtime = config.deletingLastPathComponent().appendingPathComponent("engine-runtime.json").resolvingSymlinksInPath().standardizedFileURL
+        guard actual == legacy || actual == runtime else { return nil }
+        return EngineProcess(pid: pid, binary: binary, configuration: actual)
     }
 
     static func candidates() -> [Int32] {
@@ -122,6 +138,34 @@ private struct EngineProcess {
         guard read > 0 else { return [] }
         return Array(pids.prefix(Int(read) / MemoryLayout<Int32>.size)).filter { $0 > 1 }
     }
+}
+
+// Credentials never enter diagnostic records. Only a verified owned runtime is inspected.
+struct EngineAPI: Equatable, Sendable {
+    let port: Int
+    let secret: String
+    let nodes: [String: Int]
+    let final: String?
+    let interruptions: [Int: Bool]
+}
+
+private func availableLoopbackPort() throws -> Int {
+    let fd = socket(AF_INET, SOCK_STREAM, 0)
+    guard fd >= 0 else { throw LinkError.message("无法准备本机诊断接口。") }
+    defer { close(fd) }
+    var address = sockaddr_in()
+    address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    address.sin_family = sa_family_t(AF_INET)
+    address.sin_addr.s_addr = inet_addr("127.0.0.1")
+    let result = withUnsafePointer(to: &address) { pointer in
+        pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+    }
+    var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+    let read = withUnsafeMutablePointer(to: &address) { pointer in
+        pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &length) }
+    }
+    guard result == 0 && read == 0 else { throw LinkError.message("无法准备本机诊断接口。") }
+    return Int(UInt16(bigEndian: address.sin_port))
 }
 
 final class Engine {
@@ -148,6 +192,43 @@ final class Engine {
         return EngineProcess.candidates().first { EngineProcess.read($0, config: paths.config) != nil }
     }
     func isRunning() -> Bool { ownedPID() != nil }
+    func diagnosticAPI() -> EngineAPI? {
+        guard let pid = ownedPID(), let process = EngineProcess.read(pid, config: paths.config),
+              process.configuration == paths.runtimeConfig.resolvingSymlinksInPath().standardizedFileURL,
+              let data = try? Data(contentsOf: paths.runtimeConfig), data.count < 5_000_000,
+              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let experimental = root["experimental"] as? [String: Any],
+              let api = experimental["clash_api"] as? [String: Any],
+              let address = api["external_controller"] as? String, address.hasPrefix("127.0.0.1:"),
+              let port = Int(address.dropFirst("127.0.0.1:".count)), (1024...65535).contains(port),
+              let secret = api["secret"] as? String, secret.count >= 32,
+              let outbounds = root["outbounds"] as? [[String: Any]] else { return nil }
+        var nodes: [String: Int] = [:]
+        var interruptions: [Int: Bool] = [:]
+        for (index, outbound) in outbounds.enumerated() {
+            if let tag = outbound["tag"] as? String { nodes[tag] = index + 1 }
+            if ["urltest", "selector"].contains(outbound["type"] as? String ?? "") { interruptions[index + 1] = outbound["interrupt_exist_connections"] as? Bool ?? false }
+        }
+        return EngineAPI(port: port, secret: secret, nodes: nodes, final: (root["route"] as? [String: Any])?["final"] as? String ?? outbounds.first?["tag"] as? String, interruptions: interruptions)
+    }
+    private func prepareRuntime() throws {
+        guard var root = try JSONSerialization.jsonObject(with: Data(contentsOf: paths.config)) as? [String: Any] else {
+            throw LinkError.message("连接配置无法读取，请重新导入。")
+        }
+        // No raw file or GUI-owned stdout pipe: a crashed collector cannot block or kill forwarding.
+        root["log"] = ["level": "warn", "timestamp": true, "output": "/dev/null"]
+        var experimental = root["experimental"] as? [String: Any] ?? [:]
+        var api = experimental["clash_api"] as? [String: Any] ?? [:]
+        api["external_controller"] = "127.0.0.1:\(try availableLoopbackPort())"
+        api["secret"] = UUID().uuidString + UUID().uuidString
+        api["external_ui"] = ""
+        api["external_ui_download_url"] = ""
+        api["access_control_allow_origin"] = ["http://glink.invalid"]
+        api["access_control_allow_private_network"] = false
+        experimental["clash_api"] = api; root["experimental"] = experimental
+        try paths.save(JSONSerialization.data(withJSONObject: root), to: paths.runtimeConfig)
+        _ = try validate(paths.runtimeConfig)
+    }
     func start() throws -> ConnectionConfig {
         let config = try validate(paths.config)
         if let pid = ownedPID(), let process = EngineProcess.read(pid, config: paths.config) {
@@ -159,25 +240,27 @@ final class Engine {
             throw LinkError.message("端口 \(config.port) 正被另一个代理占用。请先关闭旧工具包（04）或其他代理软件，再开启G-Link。")
         }
         try paths.prepare()
-        if FileManager.default.fileExists(atPath: paths.log.path) {
-            let old = paths.root.appendingPathComponent("engine.previous.log")
-            try? FileManager.default.removeItem(at: old)
-            try FileManager.default.moveItem(at: paths.log, to: old)
-        }
-        FileManager.default.createFile(atPath: paths.log.path, contents: nil, attributes: [.posixPermissions: 0o600])
-        let output = try FileHandle(forWritingTo: paths.log)
-        defer { try? output.close() }
+        try prepareRuntime()
         let process = Process()
-        process.executableURL = executable; process.arguments = ["run", "-c", paths.config.path]
+        process.executableURL = executable; process.arguments = ["run", "-c", paths.runtimeConfig.path]
         process.currentDirectoryURL = paths.root
-        process.standardOutput = output; process.standardError = output; process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice; process.standardError = FileHandle.nullDevice; process.standardInput = FileHandle.nullDevice
         try process.run(); task = process
         do {
             try paths.save(JSONSerialization.data(withJSONObject: ["pid": process.processIdentifier, "binary": executable.path]), to: paths.pid)
             for _ in 0..<20 {
                 guard process.isRunning else { throw LinkError.message("连接程序未能启动。请检查配置，或在帮助中打开本地日志。") }
                 let ready = try command("/usr/sbin/lsof", ["-a", "-p", String(process.processIdentifier), "-iTCP:\(config.port)", "-sTCP:LISTEN", "-t"])
-                if ready.status == 0 { return config }
+                if ready.status == 0 {
+                    // Only after a new managed engine starts: old raw logs are no longer being written.
+                    // Configuration, runtime identity and proxy recovery records are never log cleanup targets.
+                    for url in [paths.log, paths.root.appendingPathComponent("engine.previous.log")] {
+                        if (try? FileManager.default.attributesOfItem(atPath: url.path)[.type]) as? FileAttributeType == .typeRegular {
+                            try? FileManager.default.removeItem(at: url)
+                        }
+                    }
+                    return config
+                }
                 Thread.sleep(forTimeInterval: 0.2)
             }
             throw LinkError.message("等待连接程序启动超时，请重试。")

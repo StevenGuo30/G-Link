@@ -165,7 +165,7 @@ def case(base, mode, public, key):
 
 def main():
     run(["/usr/bin/xcrun", "swiftc", "-swift-version", "5", "-O",
-         *[ROOT / "gui/Sources" / name for name in ("Core.swift", "MacNetwork.swift", "AppModel.swift", "AppUpdates.swift")],
+         *[ROOT / "gui/Sources" / name for name in ("Core.swift", "MacNetwork.swift", "AppModel.swift", "AppUpdates.swift", "DiagnosticStore.swift", "Diagnostics.swift")],
          ROOT / "gui/tests/UpdateHarness.swift", "-F", SPARKLE, "-framework", "Sparkle", "-framework", "AppKit",
          "-framework", "SwiftUI", "-framework", "SystemConfiguration", "-framework", "Security",
          "-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks", "-o", BUILD / "update-harness"])

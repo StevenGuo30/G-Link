@@ -24,15 +24,32 @@ private enum BackdropSession {
     @Published var busyText = "正在连接"
     @Published var checkResult: String?
     @Published var checking = false
+    @Published var showDiagnostics = false
+    @Published var reportMessage: String?
+    @Published var reportPreview: String?
+    @Published var exportingReport = false
+    @Published var backgroundDiagnostics = UserDefaults.standard.object(forKey: "backgroundDiagnostics") as? Bool ?? true {
+        didSet {
+            guard !isPreview else { return }
+            UserDefaults.standard.set(backgroundDiagnostics, forKey: "backgroundDiagnostics")
+            Task { await diagnostics.setAutomatic(backgroundDiagnostics && state == .on) }
+        }
+    }
     @Published var setupStep = 1
     let paths: AppPaths
     let engine: Engine
     let network: MacNetwork
+    let diagnostics: Diagnostics
     let presetURL: URL?
     let isPreview: Bool
     let animatePreview: Bool
     let backdropCity: Int
     private var timer: Timer?
+    private var diagnosticTask: Task<Void, Never>?
+    private var diagnosticID = UUID()
+    private var refreshID = UUID()
+    private var firstRefresh = true
+    private var sleepObservers: [NSObjectProtocol] = []
     private var mainWindow: NSWindow?
     private lazy var updates = AppUpdates()
     var busy: Bool { state == .busy }
@@ -45,6 +62,7 @@ private enum BackdropSession {
         self.animatePreview = animatePreview
         backdropCity = preview == nil ? BackdropSession.city : previewCity
         self.paths = paths
+        diagnostics = Diagnostics(paths: paths)
         let binary = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/sing-box")
         engine = Engine(paths: paths, executable: binary); network = MacNetwork(paths: paths)
         let preset = Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("连接配置.qinglink")
@@ -56,25 +74,50 @@ private enum BackdropSession {
             return
         }
         refresh()
-        if !hasConfig { page = .setup }
-        timer = Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { [weak self] _ in
+        Task { await diagnostics.begin(automatic: backgroundDiagnostics) }
+        let center = NSWorkspace.shared.notificationCenter
+        sleepObservers = [
+            center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.cancelDiagnosis(); await self?.diagnostics.setSleeping(true) }
+            },
+            center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in await self?.diagnostics.setSleeping(false); self?.refresh() }
+            }
+        ]
+        timer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
         }
     }
     func refresh() {
+        Task { await refreshState() }
+    }
+    private func refreshState() async {
         guard !busy && !isPreview else { return }
-        config = (try? Data(contentsOf: paths.config)).flatMap { try? ConnectionConfig.parse($0) }
-        let running = engine.isRunning()
-        if network.hasBackup || running {
-            state = network.hasBackup && running && config.map { network.systemUses(port: $0.port) } == true ? .on : .recovery
-        } else { state = config == nil ? .unconfigured : .off }
+        let id = UUID(); refreshID = id
+        let paths = paths, engine = engine, network = network
+        let snapshot = await Task.detached { () -> (ConnectionConfig?, Bool, Bool, Bool, EngineAPI?) in
+            let config = (try? Data(contentsOf: paths.config)).flatMap { try? ConnectionConfig.parse($0) }
+            let running = engine.isRunning(), backup = network.hasBackup
+            return (config, running, backup, config.map { network.systemUses(port: $0.port) } == true, running ? engine.diagnosticAPI() : nil)
+        }.value
+        guard refreshID == id && !busy else { return }
+        let old = state
+        config = snapshot.0
+        if snapshot.1 || snapshot.2 { state = snapshot.1 && snapshot.2 && snapshot.3 ? .on : .recovery }
+        else { state = config == nil ? .unconfigured : .off }
+        if firstRefresh { firstRefresh = false; if config == nil { page = .setup } }
+        await diagnostics.setAutomatic(backgroundDiagnostics && state == .on)
+        await diagnostics.setConnection(port: snapshot.1 ? config?.port : nil, api: snapshot.4)
+        if old != state { await diagnostics.record(.state, state == .on ? .on : state == .recovery ? .recovery : .off) }
     }
     func toggle() {
         if state == .unconfigured { page = .setup; return }
         if state == .on || state == .recovery { disconnect(); return }
         message = nil; busyText = "正在准备连接"; state = .busy; checkResult = nil
+        refreshID = UUID(); cancelDiagnosis()
         let engine = engine, network = network
         Task {
+            await diagnostics.record(.operation, .connecting)
             let result = await Task.detached { () -> String? in
                 do {
                     let config = try engine.start()
@@ -93,33 +136,78 @@ private enum BackdropSession {
             state = .off; message = result
             // SystemConfiguration 通知可能稍后才更新活动网络状态。
             try? await Task.sleep(nanoseconds: 600_000_000)
-            refresh()
+            await refreshState()
+            await diagnostics.record(.operation, result == nil ? .ok : .failed)
             if result == nil && state == .on { diagnose() }
         }
     }
     func disconnect(completion: ((Bool) -> Void)? = nil) {
         guard !busy else { completion?(false); return }
         message = nil; busyText = "正在恢复原网络"; state = .busy
+        refreshID = UUID(); cancelDiagnosis()
         let engine = engine, network = network
         Task {
+            await diagnostics.record(.operation, .disconnecting)
+            await diagnostics.setConnection(port: nil, api: nil)
             let result = await Task.detached { () -> String? in
                 do { try network.restore(); try engine.stop(); return nil }
                 catch { return error.localizedDescription }
             }.value
-            state = .off; message = result; checkResult = nil; refresh()
+            state = .off; message = result; checkResult = nil; await refreshState()
+            await diagnostics.record(.operation, result == nil ? .ok : .failed)
             completion?(result == nil)
         }
     }
     func diagnose() {
-        guard !checking, let config else { return }
+        guard !isPreview, !checking, state == .on, let config else { return }
         checking = true; checkResult = nil
-        let engine = engine
-        Task {
-            let good = await Task.detached { engine.testNetwork(port: config.port) }.value
+        let id = UUID(); diagnosticID = id
+        diagnosticTask = Task {
+            let result = await diagnostics.check(port: config.port, full: true)
+            guard !Task.isCancelled && id == diagnosticID else { return }
             checking = false
-            if state == .on {
-                checkResult = good ? "连接正常" : "暂时无法联网，请检查 Wi-Fi 或稍后重试。"
-            }
+            if state == .on { checkResult = result?.rawValue ?? "检测未完成，请稍后重试。" }
+        }
+    }
+    func cancelDiagnosis() { diagnosticID = UUID(); diagnosticTask?.cancel(); diagnosticTask = nil; checking = false }
+    func markStutter() {
+        guard !isPreview else { return }
+        reportMessage = nil
+        Task {
+            do { try await diagnostics.store.markIncident(); reportMessage = "已保存最近现场，接下来两分钟会继续记录。可随时导出报告。" }
+            catch { reportMessage = "暂时无法保存现场，请检查磁盘空间。" }
+        }
+    }
+    func previewReport() {
+        guard !isPreview else { return }
+        Task {
+            do {
+                let data = try await diagnostics.store.report()
+                reportPreview = try await Task.detached {
+                    let json = try JSONSerialization.jsonObject(with: data)
+                    let text = String(decoding: try JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted, .sortedKeys]), as: UTF8.self)
+                    return String(text.prefix(16_000)) + (text.count > 16_000 ? "\n（预览已省略其余内容，导出包含完整报告。）" : "")
+                }.value
+            } catch { reportMessage = "暂时无法读取报告，请检查磁盘空间。" }
+        }
+    }
+    func exportReport() {
+        guard !isPreview && !exportingReport else { return }
+        exportingReport = true
+        Task {
+            defer { exportingReport = false }
+            do {
+                let data = try await diagnostics.store.report()
+                let panel = NSSavePanel(); panel.allowedContentTypes = [.json]
+                panel.nameFieldStringValue = "G-Link-诊断报告.json"
+                panel.message = "报告不含节点地址、配置、凭据或浏览网址。保存后由你决定是否发送给维护者。"
+                guard panel.runModal() == .OK, let destination = panel.url else { return }
+                try await Task.detached {
+                    try data.write(to: destination, options: .atomic)
+                    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destination.path)
+                }.value
+                reportMessage = "报告已保存。请同时告诉维护者大致卡顿时间和视频网站。"
+            } catch { reportMessage = "报告保存失败，请检查磁盘空间和保存位置。" }
         }
     }
     func chooseConfig() {
@@ -135,6 +223,7 @@ private enum BackdropSession {
     func importConfig(_ url: URL) {
         guard !busy && !network.hasBackup && !engine.isRunning() else { message = "请先关闭连接，再导入配置。"; return }
         message = nil; state = .busy; busyText = "正在检查配置"
+        refreshID = UUID(); cancelDiagnosis()
         let engine = engine, paths = paths
         Task {
             let result = await Task.detached { () -> String? in
@@ -151,7 +240,8 @@ private enum BackdropSession {
                     return nil
                 } catch { return error.localizedDescription }
             }.value
-            state = .off; message = result; refresh()
+            state = .off; message = result; await refreshState()
+            await diagnostics.record(.operation, result == nil ? .imported : .failed)
             if result == nil { setupStep = 3 }
         }
     }
@@ -179,7 +269,7 @@ private enum BackdropSession {
         do { try updates.check() }
         catch { message = "暂时无法检查更新，请稍后重试。" }
     }
-    func openLogs() { try? paths.prepare(); NSWorkspace.shared.open(paths.root) }
+    func openLogs() { showDiagnostics = true }
     func rememberWindow() {
         DispatchQueue.main.async { [weak self] in
             guard let window = NSApp.windows.first(where: { $0.canBecomeMain && $0.title == "G-Link" }) else { return }
