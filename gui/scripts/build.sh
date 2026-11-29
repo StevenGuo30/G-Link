@@ -1,5 +1,8 @@
 #!/bin/bash
 set -euo pipefail
+# Application resources are public. Keep executable modes compatible with Sparkle
+# delta updates even when the invoking shell uses a private-data umask.
+umask 022
 ROOT="$(cd "$(dirname "$0")/../.." && pwd -P)"
 BUILD="$ROOT/gui/.build"
 DIST="${GLINK_DIST_DIR:-$ROOT/dist}"

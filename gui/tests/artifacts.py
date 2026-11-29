@@ -24,6 +24,7 @@ assert info["SUAllowsAutomaticUpdates"] is False and info["SUEnableSystemProfili
 assert info["SURequireSignedFeed"] is True and info["SUVerifyUpdateBeforeExtraction"] is True
 assert info["SUFeedURL"] == "https://github.com/StevenGuo30/G-Link/releases/latest/download/appcast.xml"
 assert (app / "Contents/Frameworks/Sparkle.framework/Versions/Current").is_symlink()
+assert (app / "Contents/Frameworks/Sparkle.framework/Versions/B/Sparkle").stat().st_mode & 0o777 == 0o755, "Sparkle 可执行权限必须为 0755，才能使用增量更新"
 subprocess.run([str(app / "Contents/MacOS/G-Link"), "--self-test"], check=True)
 assert not list(app.rglob("*.qinglink"))
 assert not list(app.rglob("config.json"))

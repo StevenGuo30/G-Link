@@ -53,7 +53,8 @@ python3 gui/tests/updates.py
 bash gui/scripts/package.sh public
 bash gui/scripts/package.sh update
 cp "$GLINK_DIST_DIR/G-Link-公开应用.zip" "$GLINK_DIST_DIR/G-Link-v0.1.7-macOS.zip"
-python3 gui/scripts/update-feed.py --notes /path/to/release-notes.txt
+python3 gui/scripts/update-feed.py --notes /path/to/release-notes.txt \
+  --delta-from /path/to/previous-release/G-Link.app
 python3 gui/scripts/export-public.py
 python3 gui/tests/artifacts.py
 ```
@@ -61,6 +62,11 @@ python3 gui/tests/artifacts.py
 更新签名脚本会检查钥匙串公钥与应用公钥一致，并验证归档内容和生成的签名。
 它会生成 `appcast.xml` 和包含公开安装包、OTA 包及清单的 `SHA256SUMS-v版本.txt`。
 源码清单 `SOURCE-MANIFEST.json` 应同步为公开源码 ZIP 内生成的版本，然后提交代码。
+
+`--delta-from` 可省略或重复指定多个保留的正式旧版应用。脚本会在临时目录中生成增量包，
+实际应用补丁、比较全部文件内容与权限、验证应用签名后再签名；不会修改传入的旧版或新版应用。
+增量包命名为 `G-Link-v版本-from-旧构建号.delta`，同样列入 SHA256 清单。
+旧版匹配且权限正确时，Sparkle 优先下载增量包；不匹配或补丁应用失败时回退到完整 ZIP。
 
 将以下四个文件上传至同一个 Release，确认全部上传完成后再正式发布并设为 latest：
 
@@ -72,12 +78,31 @@ python3 gui/tests/artifacts.py
 私人分享包不能上传 Release。不要在签名后编辑清单或重新压缩 OTA 包；任何修改都需要重新签名。
 发布前验证新版本可从旧版本更新；发布后验证 latest 清单和附件可访问，且远端 SHA256 与本地相同。
 
+若提供增量更新，还要上传对应的 `.delta` 文件。先上传并校验增量文件，最后发布重新签名的清单，
+避免旧客户端先看到尚未上传的下载地址。为已有版本补增量包时，完整 ZIP 的字节保持不变。
+
+### 旧包权限与下载中断
+
+最初的 0.1.6 / 0.1.7 构建可能继承 `umask 077`，使 Sparkle 可执行文件权限为 0700。
+Sparkle 会因此跳过增量更新。构建脚本现固定使用公开应用资源所需的 `umask 022`；
+这不改变用户配置、恢复记录和日志的私有权限。
+
+维护者修复已安装的旧包时，先核对实际运行路径并执行 `codesign --verify --deep --strict`，
+只把 `Contents/Frameworks/Sparkle.framework/Versions/B/Sparkle` 的权限改为 0755，再验证签名。
+不要替换正在运行的二进制或改写配置。增量生成器只在隔离副本中进行同样的权限归一化；
+未修复的旧包仍会安全回退到完整 ZIP，不应宣称它们都能立即使用增量更新。
+
+遇到下载报错，先检查系统日志中的错误域、错误码及实际接收长度。
+`NSURLErrorDomain -1005` 表示传输连接中断；收到的字节少于清单长度时不能归因于签名错误。
+增量更新通过减少下载量降低长连接中断的影响，不提供断点续传，也不保证消除网络掉线。
+
 ## 回归验证
 
 `gui/tests/updates.py` 使用一次性签名密钥、本地 HTTP 服务、独立应用和配置目录，测试无更新、
 用户取消、篡改清单、篡改安装包、真实替换重启及网络恢复失败阻止退出后重试。
 它不会读取私人节点或修改系统代理。真实管理员授权取消、Gatekeeper 与不同安装目录需在目标 Mac 验证。
 `gui/tests/artifacts.py` 另行验证签名、ZIP 解压后的框架符号链接，以及公开包不含私人配置。
+更新测试还覆盖增量安装重启、旧包内容变化后回退完整包，以及旧权限跳过增量包。
 
 ## 诊断的隐私与兼容边界
 
@@ -95,3 +120,4 @@ python3 gui/tests/artifacts.py
 
 参考：[Sparkle 接入文档](https://sparkle-project.org/documentation/)、
 [发布更新](https://sparkle-project.org/documentation/publishing/)。
+[增量更新与权限要求](https://sparkle-project.org/documentation/delta-updates/)。
