@@ -69,6 +69,7 @@ open dist/G-Link.app
 bash gui/scripts/package.sh public
 python3 gui/scripts/export-public.py
 python3 gui/tests/engine.py
+python3 gui/tests/connection-policy.py
 python3 gui/tests/diagnostics.py
 python3 gui/tests/artifacts.py
 ```

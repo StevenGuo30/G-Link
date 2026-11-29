@@ -63,8 +63,12 @@ import Darwin
         let original: [String: Any] = [
             "log": ["level": "info"],
             "inbounds": [["type": "mixed", "listen": "127.0.0.1", "listen_port": enginePort]],
-            "outbounds": [["type": "socks", "tag": "PRIVATE-NODE-TAG", "server": "127.0.0.1", "server_port": 9]],
-            "route": ["final": "PRIVATE-NODE-TAG"]
+            "outbounds": [
+                ["type": "socks", "tag": "PRIVATE-NODE-TAG", "server": "127.0.0.1", "server_port": 9],
+                ["type": "urltest", "tag": "PRIVATE-GROUP-TAG", "outbounds": ["PRIVATE-NODE-TAG"], "url": "http://127.0.0.1:\(targetPort)/ok", "interval": "30s", "tolerance": 80, "interrupt_exist_connections": true],
+                ["type": "selector", "tag": "PRIVATE-SELECTOR-TAG", "outbounds": ["PRIVATE-GROUP-TAG"], "interrupt_exist_connections": true]
+            ],
+            "route": ["final": "PRIVATE-SELECTOR-TAG"]
         ]
         let originalData = try JSONSerialization.data(withJSONObject: original)
         try enginePaths.save(originalData, to: enginePaths.config)
@@ -85,8 +89,12 @@ import Darwin
         await diagnostics.setConnection(port: nil, api: nil)
         let exported = try await diagnostics.store.report()
         let text = String(decoding: exported, as: UTF8.self)
+        let exportedObject = try JSONSerialization.jsonObject(with: exported) as! [String: Any]
+        let events = exportedObject["recent"] as! [[String: Any]]
+        let settings = events.filter { $0["kind"] as? String == "configuration" }.compactMap { $0["numbers"] as? [String: Int] }
+        try expect(settings.count == 2 && settings.allSatisfy { $0["interrupts"] == 0 } && settings.contains { $0["interval_seconds"] == 180 && $0["tolerance_ms"] == 150 }, "脱敏报告记录实际生效的连接保持策略")
         try expect(text.contains("engineError"), "真实引擎错误流采集并聚合")
-        try expect(!text.contains("PRIVATE-NODE-TAG") && !text.contains("PRIVATE-BROWSING") && !text.contains(api.secret) && !text.contains("127.0.0.1"), "真实错误报告不泄露节点、网址、地址与令牌")
+        try expect(!text.contains("PRIVATE-") && !text.contains(api.secret) && !text.contains("127.0.0.1"), "真实错误报告不泄露节点、分组、网址、地址与令牌")
         try expect(engine.isRunning(), "停止采集不会停止代理引擎")
         try expect(!FileManager.default.fileExists(atPath: enginePaths.log.path), "不再产生无上限原始引擎日志")
         try engine.stop()

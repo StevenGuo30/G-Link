@@ -23,6 +23,7 @@ def allowed_files():
         "gui/scripts/archive.py", "gui/scripts/prepare-sparkle.sh", "gui/scripts/update-feed.py",
         "gui/tests/updates.py", "gui/tests/UpdateHarness.swift",
         "gui/tests/diagnostics.py", "gui/tests/DiagnosticsHarness.swift",
+        "gui/tests/connection-policy.py", "gui/tests/ConnectionPolicyHarness.swift",
         "docs/使用指南.html", "docs/assets/theme.css", "docs/assets/tutorial.js", "docs/assets/cities/shenzhen.png", "docs/assets/cities/shanghai.png",
         "docs/assets/cities/new-york.png", "docs/assets/cities/chicago.png", "docs/assets/cities/PROMPTS.txt",
         "docs/assets/setup.png", "docs/assets/connection-off.png", "docs/assets/connection-on.png", "docs/assets/recovery.png",

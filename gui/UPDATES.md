@@ -45,14 +45,15 @@ gui/.build/sparkle/bin/generate_keys --account YourProject
 3. 打包并签名。`GLINK_DIST_DIR` 可指向独立目录，避免覆盖正在运行的应用。
 
 ```bash
-export GLINK_DIST_DIR="$PWD/dist/v0.1.7"
+export GLINK_DIST_DIR="$PWD/dist/v0.1.8"
 bash gui/scripts/build.sh
 python3 gui/tests/engine.py
+python3 gui/tests/connection-policy.py
 python3 gui/tests/diagnostics.py
 python3 gui/tests/updates.py
 bash gui/scripts/package.sh public
 bash gui/scripts/package.sh update
-cp "$GLINK_DIST_DIR/G-Link-公开应用.zip" "$GLINK_DIST_DIR/G-Link-v0.1.7-macOS.zip"
+cp "$GLINK_DIST_DIR/G-Link-公开应用.zip" "$GLINK_DIST_DIR/G-Link-v0.1.8-macOS.zip"
 python3 gui/scripts/update-feed.py --notes /path/to/release-notes.txt \
   --delta-from /path/to/previous-release/G-Link.app
 python3 gui/scripts/export-public.py
@@ -107,7 +108,7 @@ Sparkle 会因此跳过增量更新。构建脚本现固定使用公开应用资
 ## 诊断的隐私与兼容边界
 
 从 0.1.7 起，原始导入配置仍为 `config.json`；启动时生成 0600 的 `engine-runtime.json`，
-仅覆盖引擎日志输出与本机诊断接口设置，不改变节点选择、路由或连接中断策略。
+管理引擎日志输出与本机诊断接口设置。0.1.8 起还应用下述连接保持策略；原始文件、节点与路由不变。
 接口只监听回环地址，使用每次引擎启动生成的随机认证，不加载或下载控制面板。
 正常运行不向文件或 GUI 管道写原始引擎日志，GUI 通过接口采集有限分类计数；采集停止不会关闭引擎。
 旧版 `config.json` 和新版运行配置启动的自有进程都必须能找回；恢复失败时保留配置、运行配置和恢复记录。
@@ -117,6 +118,26 @@ Sparkle 会因此跳过增量更新。构建脚本现固定使用公开应用资
 导出只重新编码枚举、时间、会话编号与白名单数值；拒绝任意错误文字、节点标签、域名、地址和配置内容。
 文件写入失败、轮换、超长响应、取消、符号链接、真实引擎错误流与旧进程找回均须回归。
 私享服务器采集与 SSH 部署资料保存在公开仓库外，不进入源码白名单、应用、OTA 或 Release。
+
+## 0.1.8 连接保持策略
+
+每次启动新引擎时，在运行配置中将所有 `urltest` 和 `selector` 的
+`interrupt_exist_connections` 设为 `false`。现有用户无需重新导入配置；OTA 退出清理后，
+用户重新点击“开启”即可生效。找回仍在运行的旧引擎时不热改配置或强制重启，正常关闭再开启后生效。
+
+`urltest` 的检测间隔下限为 3 分钟、切换容差下限为 150 毫秒；原有更长间隔、更大容差保留。
+短于新间隔的非零 `idle_timeout` 同步提高，避免引擎拒绝配置。缺省或零值按引擎默认值处理。
+诊断报告的 `configuration` 记录实际运行的 `interrupts`、`interval_seconds`、`tolerance_ms`，
+只包含数值与组代号，不附带节点标签、地址或凭据。
+
+已有用户连接继续使用建立连接时的节点，新连接使用新选择的节点；引擎内部连接仍按其自身规则处理。
+原节点真正失效时，已有连接仍可能失败并由浏览器重试，不能把这一改动描述为无缝迁移 TCP 连接。
+仍使用 sing-box 原生检测与选节点机制，没有加入额外的连续失败判定或冷却状态机。
+检测间隔延长会影响故障发现时间，不承诺秒级切换；后续根据实际卡顿报告再调整。
+
+`gui/tests/connection-policy.py` 检查旧配置保留、实际参数、重复启动和权限，
+再用本机模拟节点与真实引擎复现旧策略中断，对照验证小幅延迟变化不切换、自动及外层切换保留下载、
+新连接使用新节点和检测失败后选择可用节点。行为测试只在临时配置中缩短计时，不改生产默认值或系统代理。
 
 参考：[Sparkle 接入文档](https://sparkle-project.org/documentation/)、
 [发布更新](https://sparkle-project.org/documentation/publishing/)。

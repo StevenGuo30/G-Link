@@ -29,6 +29,51 @@ struct ConnectionConfig {
     }
 }
 
+// Applied to a fresh runtime copy on every start, including configurations imported
+// by older releases. Keep the source file, routes, credentials and node order intact.
+enum RuntimeConnectionPolicy {
+    static let minimumInterval: TimeInterval = 180
+    static let minimumTolerance = 150
+    private static let durationPart = try! NSRegularExpression(pattern: #"([0-9]+(?:\.[0-9]*)?|\.[0-9]+)(ns|us|µs|μs|ms|s|m|h)"#)
+
+    static func seconds(_ value: Any?) -> TimeInterval? {
+        guard let raw = value as? String else { return nil }
+        let text = raw.hasPrefix("+") ? String(raw.dropFirst()) : raw
+        if text.isEmpty || text == "0" { return 0 }
+        let units: [String: Double] = ["ns": 1e-9, "us": 1e-6, "µs": 1e-6, "μs": 1e-6, "ms": 0.001, "s": 1, "m": 60, "h": 3600]
+        let source = text as NSString
+        var offset = 0, total = 0.0
+        for part in durationPart.matches(in: text, range: NSRange(location: 0, length: source.length)) {
+            guard part.range.location == offset, let number = Double(source.substring(with: part.range(at: 1))),
+                  let unit = units[source.substring(with: part.range(at: 2))] else { return nil }
+            total += number * unit; offset = NSMaxRange(part.range)
+        }
+        guard offset == source.length, total.isFinite, total <= Double(Int64.max) / 1_000_000_000 else { return nil }
+        return total
+    }
+
+    static func apply(to root: inout [String: Any]) {
+        guard var outbounds = root["outbounds"] as? [[String: Any]] else { return }
+        for index in outbounds.indices {
+            let type = outbounds[index]["type"] as? String
+            guard type == "urltest" || type == "selector" else { continue }
+            outbounds[index]["interrupt_exist_connections"] = false
+            guard type == "urltest" else { continue }
+            // Preserve settings that already switch less often. Missing/zero
+            // durations use sing-box's defaults (3m interval, 30m idle timeout).
+            let interval = seconds(outbounds[index]["interval"]) ?? minimumInterval
+            if interval < minimumInterval { outbounds[index]["interval"] = "3m" }
+            let effectiveInterval = max(interval, minimumInterval)
+            if let idle = seconds(outbounds[index]["idle_timeout"]), idle > 0, idle < effectiveInterval {
+                outbounds[index]["idle_timeout"] = outbounds[index]["interval"] ?? "3m"
+            }
+            let tolerance = (outbounds[index]["tolerance"] as? NSNumber)?.intValue ?? 0
+            outbounds[index]["tolerance"] = max(tolerance, minimumTolerance)
+        }
+        root["outbounds"] = outbounds
+    }
+}
+
 struct AppPaths {
     let root: URL
     var config: URL { root.appendingPathComponent("config.json") }
@@ -146,7 +191,7 @@ struct EngineAPI: Equatable, Sendable {
     let secret: String
     let nodes: [String: Int]
     let final: String?
-    let interruptions: [Int: Bool]
+    let groups: [Int: [String: Int64]]
 }
 
 private func availableLoopbackPort() throws -> Int {
@@ -204,17 +249,28 @@ final class Engine {
               let secret = api["secret"] as? String, secret.count >= 32,
               let outbounds = root["outbounds"] as? [[String: Any]] else { return nil }
         var nodes: [String: Int] = [:]
-        var interruptions: [Int: Bool] = [:]
+        var groups: [Int: [String: Int64]] = [:]
         for (index, outbound) in outbounds.enumerated() {
             if let tag = outbound["tag"] as? String { nodes[tag] = index + 1 }
-            if ["urltest", "selector"].contains(outbound["type"] as? String ?? "") { interruptions[index + 1] = outbound["interrupt_exist_connections"] as? Bool ?? false }
+            let type = outbound["type"] as? String ?? ""
+            if type == "urltest" || type == "selector" {
+                var settings: [String: Int64] = ["group": Int64(index + 1), "interrupts": outbound["interrupt_exist_connections"] as? Bool == true ? 1 : 0]
+                if type == "urltest" {
+                    let interval = RuntimeConnectionPolicy.seconds(outbound["interval"]) ?? 180
+                    settings["interval_seconds"] = Int64(interval == 0 ? 180 : interval)
+                    let tolerance = (outbound["tolerance"] as? NSNumber)?.int64Value ?? 0
+                    settings["tolerance_ms"] = tolerance == 0 ? 50 : tolerance
+                }
+                groups[index + 1] = settings
+            }
         }
-        return EngineAPI(port: port, secret: secret, nodes: nodes, final: (root["route"] as? [String: Any])?["final"] as? String ?? outbounds.first?["tag"] as? String, interruptions: interruptions)
+        return EngineAPI(port: port, secret: secret, nodes: nodes, final: (root["route"] as? [String: Any])?["final"] as? String ?? outbounds.first?["tag"] as? String, groups: groups)
     }
     private func prepareRuntime() throws {
         guard var root = try JSONSerialization.jsonObject(with: Data(contentsOf: paths.config)) as? [String: Any] else {
             throw LinkError.message("连接配置无法读取，请重新导入。")
         }
+        RuntimeConnectionPolicy.apply(to: &root)
         // No raw file or GUI-owned stdout pipe: a crashed collector cannot block or kill forwarding.
         root["log"] = ["level": "warn", "timestamp": true, "output": "/dev/null"]
         var experimental = root["experimental"] as? [String: Any] ?? [:]

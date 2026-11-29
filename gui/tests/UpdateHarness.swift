@@ -24,7 +24,21 @@ import Sparkle
     }
     func applicationDidFinishLaunching(_ notification: Notification) {
         if Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String == "2" {
-            record("relaunched-2"); exit(0)
+            do {
+                let paths = AppPaths(root: root.appendingPathComponent("state"))
+                let engine = Engine(paths: paths, executable: Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/sing-box"))
+                defer { try? engine.stop() }
+                _ = try engine.start()
+                guard let api = engine.diagnosticAPI(), api.groups.count == 2,
+                      api.groups.values.allSatisfy({ $0["interrupts"] == 0 }),
+                      api.groups.values.contains(where: { $0["interval_seconds"] == 180 && $0["tolerance_ms"] == 150 }) else {
+                    throw LinkError.message("升级后未应用连接保持策略")
+                }
+                try engine.stop()
+                record("preserved-config-policy-applied")
+                record("relaunched-2")
+            } catch { record("ERROR-relaunch-policy: \(error)"); exit(2) }
+            exit(0)
         }
         do {
             model = AppModel(paths: AppPaths(root: root.appendingPathComponent("state")))

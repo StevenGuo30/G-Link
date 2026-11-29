@@ -128,7 +128,13 @@ def case(base, mode, public, key):
     config = state / "config.json"
     config.write_text(json.dumps({
         "inbounds": [{"type": "mixed", "listen": "127.0.0.1", "listen_port": port}],
-        "outbounds": [{"type": "socks", "tag": "unused", "server": "127.0.0.1", "server_port": 9}, {"type": "direct", "tag": "direct"}],
+        "outbounds": [
+            {"type": "socks", "tag": "unused", "server": "127.0.0.1", "server_port": 9},
+            {"type": "direct", "tag": "direct"},
+            {"type": "urltest", "tag": "auto", "outbounds": ["direct"], "url": f"http://127.0.0.1:{server.server_port}/",
+             "interval": "30s", "tolerance": 80, "interrupt_exist_connections": True},
+            {"type": "selector", "tag": "select", "outbounds": ["auto"], "interrupt_exist_connections": True},
+        ],
         "route": {"final": "direct"},
     }))
     original_config = config.read_bytes()
@@ -168,6 +174,7 @@ def case(base, mode, public, key):
         if installs:
             assert events.index("engine-stopped-before-exit") < events.index("relaunched-2"), events
             assert "quit-waits-for-cleanup" in events
+            assert "preserved-config-policy-applied" in events
         if mode == "restore-failure":
             assert "restore-failure-blocked-quit" in events
         if mode.startswith("delta"):

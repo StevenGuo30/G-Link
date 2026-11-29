@@ -22,7 +22,7 @@ struct DiagnosticRecord: Codable {
     var stage: DiagnosticStage?
     var numbers: [String: Int64] = [:]
 
-    static let numberKeys: Set<String> = ["node", "previous", "group", "active", "count", "down", "up", "connections", "duration_ms", "connection_ms", "local_dns_ms", "tls_ms", "first_byte_ms", "http_status", "bytes", "interval_seconds", "interrupts", "dropped", "build"]
+    static let numberKeys: Set<String> = ["node", "previous", "group", "active", "count", "down", "up", "connections", "duration_ms", "connection_ms", "local_dns_ms", "tls_ms", "first_byte_ms", "http_status", "bytes", "interval_seconds", "tolerance_ms", "interrupts", "dropped", "build"]
     var sanitized: DiagnosticRecord {
         var copy = self
         copy.numbers = numbers.filter { Self.numberKeys.contains($0.key) }

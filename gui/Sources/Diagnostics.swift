@@ -191,9 +191,9 @@ actor Diagnostics {
         await store.append(DiagnosticRecord(kind: .captureGap, status: api == nil ? .unavailable : .ok))
         guard id == generation else { return }
         if let api {
-            for (group, interrupts) in api.interruptions {
+            for settings in api.groups.values {
                 guard id == generation else { return }
-                await store.append(DiagnosticRecord(kind: .configuration, numbers: ["group": Int64(group), "interrupts": interrupts ? 1 : 0]))
+                await store.append(DiagnosticRecord(kind: .configuration, numbers: settings))
             }
             guard id == generation else { return }
             let config = URLSessionConfiguration.ephemeral
