@@ -8,7 +8,7 @@ enum LinkError: LocalizedError {
 
 struct ConnectionConfig {
     let port: Int
-    let nodeCount: Int
+    let catalog: NodeCatalog?
     static func parse(_ data: Data) throws -> ConnectionConfig {
         guard data.count < 5_000_000,
               let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -25,7 +25,7 @@ struct ConnectionConfig {
         }
         let nodes = outbounds.filter { !["direct", "block", "selector", "urltest", "dns"].contains($0["type"] as? String ?? "") }
         guard !nodes.isEmpty else { throw LinkError.message("配置中没有可用的代理节点，请向维护者获取连接配置。") }
-        return ConnectionConfig(port: number.intValue, nodeCount: nodes.count)
+        return ConnectionConfig(port: number.intValue, catalog: NodeCatalog.make(root: root, source: data))
     }
 }
 
@@ -77,6 +77,7 @@ enum RuntimeConnectionPolicy {
 struct AppPaths {
     let root: URL
     var config: URL { root.appendingPathComponent("config.json") }
+    var nodePreference: URL { root.appendingPathComponent("node-selection.json") }
     var backup: URL { root.appendingPathComponent("network-backup.plist") }
     var pid: URL { root.appendingPathComponent("engine.json") }
     var log: URL { root.appendingPathComponent("engine.log") }
@@ -267,8 +268,12 @@ final class Engine {
         return EngineAPI(port: port, secret: secret, nodes: nodes, final: (root["route"] as? [String: Any])?["final"] as? String ?? outbounds.first?["tag"] as? String, groups: groups)
     }
     private func prepareRuntime() throws {
-        guard var root = try JSONSerialization.jsonObject(with: Data(contentsOf: paths.config)) as? [String: Any] else {
+        let source = try Data(contentsOf: paths.config)
+        guard var root = try JSONSerialization.jsonObject(with: source) as? [String: Any] else {
             throw LinkError.message("连接配置无法读取，请重新导入。")
+        }
+        if let catalog = NodeCatalog.make(root: root, source: source) {
+            catalog.prepare(&root, savedTarget: catalog.savedTarget(in: paths))
         }
         RuntimeConnectionPolicy.apply(to: &root)
         // No raw file or GUI-owned stdout pipe: a crashed collector cannot block or kill forwarding.

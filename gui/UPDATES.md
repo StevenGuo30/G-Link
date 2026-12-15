@@ -45,7 +45,7 @@ gui/.build/sparkle/bin/generate_keys --account YourProject
 3. 打包并签名。`GLINK_DIST_DIR` 可指向独立目录，避免覆盖正在运行的应用。
 
 ```bash
-export GLINK_DIST_DIR="$PWD/dist/v0.1.9"
+export GLINK_DIST_DIR="$PWD/dist/v0.1.10"
 bash gui/scripts/build.sh
 python3 gui/tests/engine.py
 python3 gui/tests/connection-policy.py
@@ -53,7 +53,7 @@ python3 gui/tests/diagnostics.py
 python3 gui/tests/updates.py
 bash gui/scripts/package.sh public
 bash gui/scripts/package.sh update
-cp "$GLINK_DIST_DIR/G-Link-公开应用.zip" "$GLINK_DIST_DIR/G-Link-v0.1.9-macOS.zip"
+cp "$GLINK_DIST_DIR/G-Link-公开应用.zip" "$GLINK_DIST_DIR/G-Link-v0.1.10-macOS.zip"
 python3 gui/scripts/update-feed.py --notes /path/to/release-notes.txt \
   --delta-from /path/to/previous-release/G-Link.app
 python3 gui/scripts/export-public.py
@@ -156,3 +156,14 @@ captureGap 的 gapReason 区分 sleep、wake、engineConnection、poll、logStre
 唤醒后重新建立流量采样基线，避免将跨休眠的累计流量解释为持续速率。
 DNS 阶段错误优先保留超时、拒绝、重置、TLS 或取消的具体分类，不保留域名和原始错误文字。
 这些改动不重启代理、不清理用户连接、不改变 DNS、路由或选节点策略。
+
+## 0.1.10 节点显示与固定
+
+连接页和菜单栏显示默认出站链的实际节点。每轮本机采样沿引擎返回的选择组逐层读取，未取得结果时不假定已连接。
+勾选表示所选策略，「当前」表示当前默认代理节点。延迟使用已有检测记录。界面使用本机配置的节点标签，诊断报告仍只记录节点代号。
+
+运行配置复用最终选择组，允许固定到该组可达的具体代理节点。独立自动组或简单多节点列表在运行副本中增加选择组。
+只有默认目标为自动组时才显示「自动选择」。原配置、独立分流规则与已有连接保留。实时切换通过已有的本机认证接口执行并回读确认。
+本机的 node-selection.json 保存配置摘要和出站序号。配置内容变化后旧偏好失效。下次启动先恢复并核实选择，再设置系统代理。
+
+connection-policy.py 使用本地模拟节点与真实引擎，验证自动选择、在线固定、手动切回、重启恢复、替换配置、越界拒绝与实际转发。

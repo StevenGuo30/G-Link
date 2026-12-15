@@ -56,6 +56,7 @@ struct RootView: View {
                 Spacer(minLength: 12)
             }.frame(width: model.isPreview ? 700 : nil).frame(maxWidth: .infinity, maxHeight: .infinity).background { ConnectionBackdrop(city: model.backdropCity, connected: illuminated) }
         }.foregroundStyle(Palette.ink).frame(minWidth: 820, minHeight: 600).preferredColorScheme(.light)
+            .sheet(isPresented: $model.showNodes) { NodePickerView(model: model) }
             .sheet(isPresented: $model.showDiagnostics) { DiagnosticsView(model: model) }
     }
     private var pageContent: some View {
@@ -95,14 +96,119 @@ struct RootView: View {
             .overlay(alignment: .trailing) { Rectangle().fill(Color.white.opacity(illuminated ? 0.08 : 0.65)).frame(width: 1) }
     }
     private var header: some View {
-        HStack(alignment: .firstTextBaseline) {
+        HStack(alignment: .center) {
             VStack(alignment: .leading, spacing: 8) {
                 Text(model.page.rawValue).font(.system(size: 25, weight: .semibold)).foregroundStyle(illuminated ? Color.white.opacity(0.94) : Palette.ink)
                 Text("连接这件事，简单一点就好。")
                     .font(.system(size: 11)).tracking(1).foregroundStyle(illuminated ? Color.white.opacity(0.55) : Palette.secondary)
             }
             Spacer()
+            if model.page == .connection && model.showNodeControl { NodeButton(model: model) }
         }.padding(.horizontal, 34).padding(.top, 34).padding(.bottom, 23)
+    }
+}
+
+struct NodeButton: View {
+    @ObservedObject var model: AppModel
+    var body: some View {
+        let on = model.state == .on
+        let accent = on ? Palette.electric : Palette.blue
+        Button { model.showNodes = true } label: {
+            HStack(spacing: 11) {
+                Image(systemName: model.isPinned ? "pin.fill" : "point.3.connected.trianglepath.dotted")
+                    .font(.system(size: 15, weight: .medium)).foregroundStyle(accent)
+                    .frame(width: 29, height: 29).background(accent.opacity(0.13), in: Circle())
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(model.nodeMode).font(.system(size: 10, weight: .medium)).foregroundStyle(accent)
+                    Text(verbatim: model.nodeTitle).font(.system(size: 13, weight: .semibold))
+                        .lineLimit(1).truncationMode(.middle)
+                        .foregroundStyle(on ? .white : Palette.navy)
+                }
+                Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold)).foregroundStyle(accent)
+                    .padding(.leading, 7)
+            }.padding(.leading, 11).padding(.trailing, 15).frame(height: 52)
+                .background(on ? Color.white.opacity(0.09) : Color.white.opacity(0.85), in: RoundedRectangle(cornerRadius: 15))
+                .overlay(RoundedRectangle(cornerRadius: 15).stroke(on ? Color.white.opacity(0.17) : Palette.line))
+                .contentShape(RoundedRectangle(cornerRadius: 15))
+        }.buttonStyle(.plain).frame(maxWidth: 280, alignment: .trailing)
+            .help("选择节点").accessibilityLabel("选择节点，\(model.nodeMode)，\(model.nodeTitle)")
+    }
+}
+
+struct NodePickerView: View {
+    @ObservedObject var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var hovered: Int?
+    var body: some View {
+        VStack(alignment: .leading, spacing: 15) {
+            HStack {
+                Text("选择节点").foregroundStyle(Palette.ink).font(.system(size: 22, weight: .semibold))
+                Spacer()
+                if model.switchingNode { ProgressView().controlSize(.small) }
+                Button("完成") { dismiss() }.keyboardShortcut(.cancelAction).foregroundStyle(Palette.blue)
+                    .disabled(model.switchingNode)
+            }
+            if let catalog = model.config?.catalog {
+                if catalog.selector != nil && !catalog.nodes.contains(where: { $0.tag == catalog.defaultTarget }) {
+                    row(nil, title: catalog.defaultTitle, detail: catalog.automatic ? "根据延迟和可用性自动切换" : "按原配置选择",
+                        checked: model.nodeTarget == catalog.defaultTarget, current: false)
+                }
+                Text(catalog.selector == nil ? "当前节点" : "手动固定 · \(catalog.nodes.count)").font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Palette.secondary).padding(.top, 3)
+                ScrollView {
+                    LazyVStack(spacing: 3) {
+                        ForEach(catalog.nodes) { node in
+                            row(node, title: node.tag, detail: node.protocolName, checked: model.nodeTarget == node.tag,
+                                current: model.state == .on && model.currentNode == node)
+                        }
+                    }
+                }.frame(height: CGFloat(min(catalog.nodes.count, 6)) * 56 - 3)
+                if let error = model.nodeMessage {
+                    Text(error).foregroundStyle(Color.red)
+                } else if catalog.selector == nil {
+                    Text("当前配置只有一个可用节点。")
+                } else if !model.canChooseNode && !model.switchingNode {
+                    Text("请关闭连接再重新开启，然后选择节点。")
+                } else {
+                    Text(model.state == .on ? "切换只影响新连接。固定后不会自动换线，下次开启仍生效。" : "下次开启时使用所选节点。")
+                }
+            } else { Text("请先导入配置。") }
+        }.font(.system(size: 12)).foregroundStyle(Palette.secondary)
+            .padding(24).frame(width: 460).background(Palette.paper)
+            .buttonStyle(.plain).preferredColorScheme(.light)
+            .interactiveDismissDisabled(model.switchingNode)
+    }
+
+    private func row(_ node: ProxyNode?, title: String, detail: String, checked: Bool, current: Bool) -> some View {
+        let id = node?.id ?? 0
+        return Button { model.chooseNode(node) } label: {
+            HStack(spacing: 12) {
+                Image(systemName: node == nil ? "arrow.triangle.2.circlepath" : "server.rack")
+                    .font(.system(size: 15, weight: .medium)).foregroundStyle(Palette.blue)
+                    .frame(width: 32, height: 32).background(Palette.ice, in: Circle())
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(verbatim: title).font(.system(size: 14, weight: .medium)).foregroundStyle(Palette.ink)
+                        .lineLimit(1).truncationMode(.middle)
+                    Text(detail).font(.system(size: 11)).foregroundStyle(Palette.secondary)
+                }
+                Spacer(minLength: 3)
+                if current {
+                    Text("当前").font(.system(size: 10, weight: .semibold)).foregroundStyle(Palette.blue)
+                        .padding(.horizontal, 7).padding(.vertical, 3).background(Palette.ice, in: Capsule())
+                }
+                if let node, model.state == .on, let delay = model.nodeSnapshot?.delays[node.tag] {
+                    Text("\(delay) ms").font(.system(size: 11).monospacedDigit()).foregroundStyle(Palette.secondary)
+                        .help("最近一次节点检测延迟")
+                }
+                Image(systemName: checked ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 17)).foregroundStyle(checked ? Palette.blue : Palette.line)
+            }.padding(.horizontal, 14).frame(height: 53)
+                .background(checked ? Color(red: 0.925, green: 0.956, blue: 0.99) : .white, in: RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(checked || hovered == id ? Palette.blue.opacity(0.65) : Palette.line.opacity(0.6)))
+                .contentShape(RoundedRectangle(cornerRadius: 12))
+        }.disabled(!model.canChooseNode)
+            .onHover { inside in hovered = inside ? id : nil }
+            .help(title).accessibilityAddTraits(checked ? .isSelected : [])
     }
 }
 
@@ -128,7 +234,7 @@ struct ConnectionView: View {
     private var connected: Bool { model.state == .on }
     var body: some View {
         VStack(spacing: 12) {
-            ConnectionOrb(connected: connected, busy: model.busy, recovery: model.state == .recovery, animate: !model.isPreview || model.animatePreview)
+            ConnectionOrb(connected: connected, busy: model.state == .busy, recovery: model.state == .recovery, animate: !model.isPreview || model.animatePreview)
                 .padding(.top, 3)
             Text(title).font(.system(size: connected ? 37 : 31, weight: .medium)).tracking(2)
                 .foregroundStyle(connected ? Color.white : Palette.ink)

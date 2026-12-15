@@ -15,7 +15,7 @@ def allowed_files():
     names = [
         "LICENSE", "THIRD_PARTY_NOTICES.md", "gui/public.gitignore",
         "gui/Info.plist", "gui/README.md", "gui/UPDATES.md", "gui/先读我.txt", "gui/config.example.json",
-        "gui/Sources/Core.swift", "gui/Sources/MacNetwork.swift", "gui/Sources/AppModel.swift", "gui/Sources/AppUpdates.swift",
+        "gui/Sources/Core.swift", "gui/Sources/NodeSelection.swift", "gui/Sources/MacNetwork.swift", "gui/Sources/AppModel.swift", "gui/Sources/AppUpdates.swift",
         "gui/Sources/Views.swift", "gui/Sources/Main.swift", "gui/Sources/Cityscape.swift", "gui/Sources/DesignPreview.swift",
         "gui/Sources/DiagnosticStore.swift", "gui/Sources/Diagnostics.swift",
         "gui/scripts/build.sh", "gui/scripts/design-preview.sh", "gui/scripts/readme-previews.py", "gui/scripts/package.sh", "gui/scripts/icon.swift",

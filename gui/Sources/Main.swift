@@ -18,6 +18,21 @@ struct QingLinkApp: App {
         }
         MenuBarExtra("G-Link", systemImage: model.state == .on ? "link.circle.fill" : "link.circle") {
             Text(model.state == .on ? "已开启" : model.state == .recovery ? "需要恢复连接" : "未开启")
+            if model.showNodeControl, let catalog = model.config?.catalog {
+                Menu("\(model.nodeMode) · \(model.nodeTitle)") {
+                    if !catalog.nodes.contains(where: { $0.tag == catalog.defaultTarget }) {
+                        Button { model.chooseNode(nil) } label: {
+                            Label(catalog.defaultTitle, systemImage: model.nodeTarget == catalog.defaultTarget ? "checkmark" : "arrow.triangle.2.circlepath")
+                        }
+                        Divider()
+                    }
+                    ForEach(catalog.nodes) { node in
+                        Button { model.chooseNode(node) } label: {
+                            Label(node.tag, systemImage: model.nodeTarget == node.tag ? "checkmark" : "server.rack")
+                        }
+                    }
+                }.disabled(!model.canChooseNode)
+            }
             Button("显示主窗口") { model.showWindow() }
             Button(model.state == .on ? "关闭" : model.state == .recovery ? "恢复连接" : "开启") { model.toggle() }.disabled(model.busy)
             Divider()
@@ -77,6 +92,19 @@ func runEngineTest(root: URL, port: Int, target: String) throws {
 
 @MainActor func renderPreviews(to directory: URL, city: Int = 1) throws {
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    if CommandLine.arguments.contains("--nodes") {
+        for name in ["nodes-auto", "nodes-fixed", "nodes-off"] {
+            let model = AppModel(preview: name == "nodes-off" ? .off : .on)
+            model.previewSelection(fixed: name == "nodes-fixed")
+            let host = NSHostingView(rootView: NodePickerView(model: model))
+            host.appearance = NSAppearance(named: .aqua)
+            host.setFrameSize(host.fittingSize); host.layoutSubtreeIfNeeded()
+            guard let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { throw LinkError.message("无法生成节点预览") }
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            try bitmap.representation(using: .png, properties: [:])?.write(to: directory.appendingPathComponent(name + ".png"))
+        }
+        return
+    }
     if CommandLine.arguments.contains("--diagnostics") {
         for name in ["diagnostics", "diagnostics-options", "diagnostics-checking", "diagnostics-slow", "diagnostics-off"] {
             let model = AppModel(preview: name == "diagnostics-off" ? .off : .on)

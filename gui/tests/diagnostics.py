@@ -57,7 +57,7 @@ try:
         temp = Path(folder)
         driver = temp / 'diagnostics'
         subprocess.run(['/usr/bin/xcrun', 'swiftc', '-swift-version', '5',
-                        *[str(ROOT / 'gui/Sources' / name) for name in ['Core.swift', 'DiagnosticStore.swift', 'Diagnostics.swift']],
+                        *[str(ROOT / 'gui/Sources' / name) for name in ['Core.swift', 'NodeSelection.swift', 'DiagnosticStore.swift', 'Diagnostics.swift']],
                         str(ROOT / 'gui/tests/DiagnosticsHarness.swift'), '-o', str(driver)], check=True, timeout=90)
         helper = temp / 'G-Link.app/Contents/Helpers/sing-box'
         helper.parent.mkdir(parents=True)

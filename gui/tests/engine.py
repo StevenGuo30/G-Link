@@ -48,7 +48,7 @@ try:
 
         driver = Path(temp) / "engine-lifecycle"
         subprocess.run(["/usr/bin/xcrun", "swiftc", "-swift-version", "5",
-                        str(root / "gui/Sources/Core.swift"), str(root / "gui/tests/EngineLifecycle.swift"),
+                        str(root / "gui/Sources/Core.swift"), str(root / "gui/Sources/NodeSelection.swift"), str(root / "gui/tests/EngineLifecycle.swift"),
                         "-o", str(driver)], check=True, timeout=60)
         helper = Path(temp) / "私人分享 文件夹/G-Link.app/Contents/Helpers/sing-box"
         helper.parent.mkdir(parents=True)

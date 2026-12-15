@@ -21,6 +21,12 @@ private enum BackdropSession {
     @Published var state: LinkState = .unconfigured
     @Published var config: ConnectionConfig?
     @Published var message: String?
+    @Published var showNodes = false
+    @Published var nodeMessage: String?
+    @Published private(set) var switchingNode = false
+    @Published private(set) var nodeSnapshot: NodeSnapshot?
+    @Published private(set) var savedTarget: String?
+    private var nodeAPI: EngineAPI?
     @Published var busyText = "正在连接"
     @Published var checkResult: String?
     @Published var checking = false
@@ -53,7 +59,7 @@ private enum BackdropSession {
     private var sleepObservers: [NSObjectProtocol] = []
     private var mainWindow: NSWindow?
     private lazy var updates = AppUpdates()
-    var busy: Bool { state == .busy }
+    var busy: Bool { state == .busy || switchingNode }
     var hasConfig: Bool { config != nil }
     var hasPreset: Bool { presetURL != nil }
     var installed: Bool { Bundle.main.bundleURL.deletingLastPathComponent().lastPathComponent == "Applications" }
@@ -71,7 +77,17 @@ private enum BackdropSession {
         isPreview = preview != nil
         if let preview {
             state = preview
-            if preview != .unconfigured { config = ConnectionConfig(port: 7890, nodeCount: 3) }
+            if preview != .unconfigured {
+                let servers = [ProxyNode(id: 1, tag: "东京 01", protocolName: "Hysteria2"),
+                               ProxyNode(id: 2, tag: "新加坡 02", protocolName: "VLESS · Reality"),
+                               ProxyNode(id: 3, tag: "洛杉矶 03", protocolName: "VLESS · Reality"),
+                               ProxyNode(id: 4, tag: "东京 04", protocolName: "VLESS · Reality"),
+                               ProxyNode(id: 5, tag: "新加坡 05", protocolName: "Hysteria2"),
+                               ProxyNode(id: 6, tag: "洛杉矶 06", protocolName: "Hysteria2")]
+                config = ConnectionConfig(port: 7890, catalog: NodeCatalog(fingerprint: Data(), nodes: servers,
+                    selector: "selector", defaultTarget: "auto", automatic: true))
+                previewSelection(fixed: false)
+            }
             return
         }
         refresh()
@@ -89,39 +105,130 @@ private enum BackdropSession {
             Task { @MainActor in self?.refresh() }
         }
     }
+    func previewSelection(fixed: Bool) {
+        guard isPreview else { return }
+        nodeSnapshot = NodeSnapshot(final: "selector", proxies: [
+            "selector": ["now": fixed ? "新加坡 02" : "auto"], "auto": ["now": "东京 01"],
+            "东京 01": ["history": [["delay": 82]]], "新加坡 02": ["history": [["delay": 126]]],
+            "洛杉矶 03": [:], "东京 04": ["history": [["delay": 98]]], "新加坡 05": [:], "洛杉矶 06": [:]
+        ])
+    }
+
+    var showNodeControl: Bool { config?.catalog != nil && (state == .off || state == .on) }
+    var nodeTarget: String? {
+        guard let catalog = config?.catalog else { return nil }
+        if state == .off { return savedTarget ?? catalog.defaultTarget }
+        return catalog.selector == nil ? nodeSnapshot?.current : nodeSnapshot?.target
+    }
+    var currentNode: ProxyNode? {
+        let tag = state == .on ? nodeSnapshot?.current : nodeTarget
+        return config?.catalog?.nodes.first { $0.tag == tag }
+    }
+    var isPinned: Bool {
+        guard let catalog = config?.catalog, catalog.selector != nil, let target = nodeTarget else { return false }
+        return catalog.nodes.contains(where: { $0.tag == target })
+    }
+    var nodeMode: String {
+        guard let catalog = config?.catalog else { return "节点" }
+        if isPinned { return "手动固定" }
+        if nodeTarget == catalog.defaultTarget { return catalog.defaultTitle }
+        return "当前节点"
+    }
+    var nodeTitle: String {
+        if let node = currentNode { return node.tag }
+        if state == .off { return "选择节点" }
+        if let tag = nodeSnapshot?.current { return tag }
+        return nodeSnapshot == nil ? "暂未获取" : "等待节点"
+    }
+    var canChooseNode: Bool {
+        guard !busy, let selector = config?.catalog?.selector else { return false }
+        return state == .off || (state == .on && (isPreview || nodeAPI?.final == selector))
+    }
+    func chooseNode(_ node: ProxyNode?) {
+        guard !isPreview, canChooseNode, let catalog = config?.catalog,
+              node.map(catalog.nodes.contains) ?? true else { return }
+        let target = node?.tag ?? catalog.defaultTarget
+        let live = state == .on
+        refreshID = UUID()
+        switchingNode = true
+        nodeMessage = nil
+        let paths = paths
+        Task {
+            defer { switchingNode = false }
+            if live {
+                cancelDiagnosis()
+                checkResult = nil
+                do {
+                    guard let api = nodeAPI else { throw URLError(.notConnectedToInternet) }
+                    nodeSnapshot = try await diagnostics.switchNode(api: api, catalog: catalog, target: target)
+                } catch {
+                    nodeSnapshot = nil
+                    nodeMessage = "未能确认切换，请稍后重试，或关闭连接后重新开启。"
+                    showNodes = true
+                    return
+                }
+            }
+            do {
+                try await Task.detached { try catalog.save(node, in: paths) }.value
+                savedTarget = target
+                showNodes = false
+            } catch {
+                nodeMessage = live ? "已切换，但未能保存选择。下次开启前请重新选择。" : "未能保存选择，请检查配置或磁盘空间。"
+                showNodes = true
+            }
+        }
+    }
+
     func refresh() {
         Task { await refreshState() }
     }
-    private func refreshState() async {
-        guard !busy && !isPreview else { return }
+    private func refreshState(finishingOperation: Bool = false) async {
+        guard (!busy || finishingOperation) && !isPreview else { return }
         let id = UUID(); refreshID = id
         let paths = paths, engine = engine, network = network
-        let snapshot = await Task.detached { () -> (ConnectionConfig?, Bool, Bool, Bool, EngineAPI?) in
+        let snapshot = await Task.detached { () -> (ConnectionConfig?, Bool, Bool, Bool, EngineAPI?, String?) in
             let config = (try? Data(contentsOf: paths.config)).flatMap { try? ConnectionConfig.parse($0) }
             let running = engine.isRunning(), backup = network.hasBackup
-            return (config, running, backup, config.map { network.systemUses(port: $0.port) } == true, running ? engine.diagnosticAPI() : nil)
+            return (config, running, backup, config.map { network.systemUses(port: $0.port) } == true, running ? engine.diagnosticAPI() : nil, config?.catalog?.savedTarget(in: paths))
         }.value
-        guard refreshID == id && !busy else { return }
+        guard refreshID == id && (!busy || finishingOperation) else { return }
         let old = state
+        if config?.catalog != snapshot.0?.catalog || nodeAPI != snapshot.4 {
+            nodeSnapshot = nil
+            nodeMessage = nil
+        }
         config = snapshot.0
+        nodeAPI = snapshot.4
+        savedTarget = snapshot.5
         if snapshot.1 || snapshot.2 { state = snapshot.1 && snapshot.2 && snapshot.3 ? .on : .recovery }
         else { state = config == nil ? .unconfigured : .off }
         if firstRefresh { firstRefresh = false; if config == nil { page = .setup } }
         await diagnostics.setAutomatic(backgroundDiagnostics && state == .on)
-        await diagnostics.setConnection(port: snapshot.1 ? config?.port : nil, api: snapshot.4)
+        let api = snapshot.4
+        await diagnostics.setConnection(port: snapshot.1 ? config?.port : nil, api: api) { [weak self] status in
+            guard let self, self.nodeAPI == api, self.state == .on, !self.switchingNode else { return }
+            if self.nodeSnapshot != status { self.nodeSnapshot = status }
+        }
         if old != state { await diagnostics.record(.state, state == .on ? .on : state == .recovery ? .recovery : .off) }
     }
     func toggle() {
+        guard !busy else { return }
         if state == .unconfigured { page = .setup; return }
         if state == .on || state == .recovery { disconnect(); return }
         message = nil; busyText = "正在准备连接"; state = .busy; checkResult = nil
         refreshID = UUID(); cancelDiagnosis()
-        let engine = engine, network = network
+        let engine = engine, network = network, diagnostics = diagnostics
         Task {
             await diagnostics.record(.operation, .connecting)
             let result = await Task.detached { () -> String? in
                 do {
                     let config = try engine.start()
+                    if let catalog = config.catalog, let target = catalog.savedTarget(in: engine.paths) {
+                        do {
+                            guard let api = engine.diagnosticAPI() else { throw URLError(.notConnectedToInternet) }
+                            try await diagnostics.restoreSelection(api: api, catalog: catalog, target: target)
+                        } catch { throw LinkError.message("无法确认已选节点，请重新选择后再开启。") }
+                    }
                     try network.enable(port: config.port)
                     return nil
                 } catch {
@@ -134,10 +241,10 @@ private enum BackdropSession {
                     return original
                 }
             }.value
-            state = .off; message = result
+            message = result
             // SystemConfiguration 通知可能稍后才更新活动网络状态。
             try? await Task.sleep(nanoseconds: 600_000_000)
-            await refreshState()
+            await refreshState(finishingOperation: true)
             await diagnostics.record(.operation, result == nil ? .ok : .failed)
             if result == nil && state == .on { diagnose() }
         }
@@ -154,7 +261,7 @@ private enum BackdropSession {
                 do { try network.restore(); try engine.stop(); return nil }
                 catch { return error.localizedDescription }
             }.value
-            state = .off; message = result; checkResult = nil; await refreshState()
+            message = result; checkResult = nil; await refreshState(finishingOperation: true)
             await diagnostics.record(.operation, result == nil ? .ok : .failed)
             completion?(result == nil)
         }
@@ -243,7 +350,7 @@ private enum BackdropSession {
                     return nil
                 } catch { return error.localizedDescription }
             }.value
-            state = .off; message = result; await refreshState()
+            message = result; await refreshState(finishingOperation: true)
             await diagnostics.record(.operation, result == nil ? .imported : .failed)
             if result == nil { setupStep = 3 }
         }

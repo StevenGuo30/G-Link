@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[2]
 DIST = Path(os.environ.get("GLINK_DIST_DIR", ROOT / "dist"))
 delays = {"a": 0.02, "b": 0.35}
 failures = set()
+upstreams = {}
 
 
 def exact(sock, count):
@@ -56,6 +57,7 @@ class Socks(socketserver.BaseRequestHandler):
             assert host == "127.0.0.1", "Fixture must never access the internet"
             time.sleep(delays[self.server.label])
             upstream = socket.create_connection((host, port), timeout=4)
+            upstreams[upstream.getsockname()] = self.server.label
             sock.sendall(b"\x05\x00\x00\x01" + socket.inet_aton("127.0.0.1") + b"\x00\x00")
             while True:
                 ready, _, _ = select.select([sock, upstream], [], [], 5)
@@ -83,6 +85,10 @@ class HTTP(socketserver.BaseRequestHandler):
                 if not chunk:
                     return
                 request += chunk
+            if b"/which " in request:
+                label = upstreams.get(self.client_address, "?").encode()
+                sock.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n" + label)
+                return
             if b"/stream " not in request:
                 sock.sendall(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
                 return
@@ -113,7 +119,8 @@ def main():
             state = root / "state"
             state.mkdir()
             driver = root / "policy-harness"
-            subprocess.run(["/usr/bin/xcrun", "swiftc", "-swift-version", "5", ROOT / "gui/Sources/Core.swift",
+            subprocess.run(["/usr/bin/xcrun", "swiftc", "-swift-version", "5", ROOT / "gui/Sources/Core.swift", ROOT / "gui/Sources/NodeSelection.swift",
+                            ROOT / "gui/Sources/Diagnostics.swift", ROOT / "gui/Sources/DiagnosticStore.swift",
                             ROOT / "gui/tests/ConnectionPolicyHarness.swift", "-o", driver], check=True, timeout=60)
             helper = root / "G-Link.app/Contents/Helpers/sing-box"
             helper.parent.mkdir(parents=True)
@@ -130,7 +137,7 @@ def main():
                 "route": {"final": "select"},
             }
             (state / "config.json").write_text(json.dumps(source))
-            subprocess.run([driver, state, helper], check=True, timeout=30)
+            subprocess.run([driver, state, helper, str(http_port)], check=True, timeout=50)
             prepared = json.loads((state / "engine-runtime.json").read_text())
             assert prepared["outbounds"][2]["interval"] == "3m"
             assert prepared["outbounds"][2]["idle_timeout"] == "3m"

@@ -153,6 +153,8 @@ actor Diagnostics {
     private var previousTrafficTime: TimeInterval?
     private var samplingEpoch = UUID()
     private var activeNode: Int?
+    private var selectionRevision = 0
+    private var nodeUpdate: (@MainActor @Sendable (NodeSnapshot?) -> Void)?
     private var automaticRound = 0
     private var alternateTarget = false
     private var inFlightProbes: [NetworkProbe] = []
@@ -189,7 +191,8 @@ actor Diagnostics {
         await store.append(DiagnosticRecord(kind: .captureGap, status: value ? .unavailable : .ok, gapReason: value ? .sleep : .wake))
     }
     func record(_ kind: DiagnosticKind, _ status: DiagnosticStatus) async { await store.append(DiagnosticRecord(kind: kind, status: status)) }
-    func setConnection(port: Int?, api: EngineAPI?) async {
+    func setConnection(port: Int?, api: EngineAPI?, nodeUpdate: (@MainActor @Sendable (NodeSnapshot?) -> Void)? = nil) async {
+        self.nodeUpdate = nodeUpdate
         guard self.port != port || self.api != api else { return }
         generation = UUID()
         monitorTask?.cancel(); logTask?.cancel(); automaticTask?.cancel()
@@ -205,10 +208,7 @@ actor Diagnostics {
                 await store.append(DiagnosticRecord(kind: .configuration, numbers: settings))
             }
             guard id == generation else { return }
-            let config = URLSessionConfiguration.ephemeral
-            config.connectionProxyDictionary = ["HTTPEnable": 0, "HTTPSEnable": 0, "SOCKSEnable": 0, "ProxyAutoConfigEnable": 0, "ProxyAutoDiscoveryEnable": 0]
-            config.urlCache = nil; config.httpCookieStorage = nil; config.urlCredentialStorage = nil
-            config.timeoutIntervalForRequest = 3; config.timeoutIntervalForResource = 5
+            let config = localConfiguration()
             let session = URLSession(configuration: config, delegate: LocalAPIDelegate(), delegateQueue: nil); apiSession = session
             let streamConfig = config.copy() as! URLSessionConfiguration
             streamConfig.timeoutIntervalForRequest = 86400; streamConfig.timeoutIntervalForResource = 86400
@@ -233,6 +233,52 @@ actor Diagnostics {
             }
         }
     }
+    private func localConfiguration() -> URLSessionConfiguration {
+        let config = URLSessionConfiguration.ephemeral
+        config.connectionProxyDictionary = ["HTTPEnable": 0, "HTTPSEnable": 0, "SOCKSEnable": 0, "ProxyAutoConfigEnable": 0, "ProxyAutoDiscoveryEnable": 0]
+        config.urlCache = nil; config.httpCookieStorage = nil; config.urlCredentialStorage = nil
+        config.timeoutIntervalForRequest = 3; config.timeoutIntervalForResource = 5
+        return config
+    }
+
+    // sing-box can prefer a cached selector over its configured default. Confirm
+    // any explicit saved choice before enabling the system proxy on a new start.
+    func restoreSelection(api: EngineAPI, catalog: NodeCatalog, target: String) async throws {
+        let session = URLSession(configuration: localConfiguration(), delegate: LocalAPIDelegate(), delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        _ = try await select(api: api, catalog: catalog, target: target, session: session)
+    }
+
+    func switchNode(api: EngineAPI, catalog: NodeCatalog, target: String) async throws -> NodeSnapshot {
+        guard api == self.api, let session = apiSession, !asleep else { throw URLError(.notConnectedToInternet) }
+        let id = generation
+        selectionRevision += 1
+        defer { selectionRevision += 1 }
+        let snapshot = try await select(api: api, catalog: catalog, target: target, session: session)
+        guard id == generation, !asleep else { throw URLError(.cancelled) }
+        return snapshot
+    }
+
+    private func select(api: EngineAPI, catalog: NodeCatalog, target: String, session: URLSession) async throws -> NodeSnapshot {
+        guard let selector = catalog.selector, api.final == selector, let group = api.nodes[selector],
+              api.groups[group]?["interrupts"] == 0,
+              target == catalog.defaultTarget || catalog.nodes.contains(where: { $0.tag == target }),
+              selector != ".", selector != "..",
+              let component = selector.addingPercentEncoding(withAllowedCharacters: .alphanumerics) else {
+            throw URLError(.unsupportedURL)
+        }
+        var change = request(api: api, path: "/proxies/" + component)
+        change.httpMethod = "PUT"
+        change.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        change.httpBody = try JSONSerialization.data(withJSONObject: ["name": target])
+        let (_, response) = try await session.bytes(for: change)
+        guard (response as? HTTPURLResponse)?.statusCode == 204 else { throw URLError(.badServerResponse) }
+        let proxies = try await readJSON(api: api, path: "/proxies", session: session)["proxies"] as? [String: [String: Any]] ?? [:]
+        let status = NodeSnapshot(final: api.final, proxies: proxies)
+        guard status.target == target else { throw URLError(.badServerResponse) }
+        return status
+    }
+
     private func request(api: EngineAPI, path: String) -> URLRequest {
         var request = URLRequest(url: URL(string: "http://127.0.0.1:\(api.port)\(path)")!)
         request.setValue("Bearer " + api.secret, forHTTPHeaderField: "Authorization")
@@ -251,18 +297,17 @@ actor Diagnostics {
     }
     private func poll(api: EngineAPI, session: URLSession, generation id: UUID) async {
         guard id == generation && !asleep else { return }
-        let epoch = samplingEpoch
+        let epoch = samplingEpoch, revision = selectionRevision
+        var receivedNodes = false
         do {
             let proxies = try await readJSON(api: api, path: "/proxies", session: session)["proxies"] as? [String: [String: Any]] ?? [:]
             guard id == generation && !asleep && epoch == samplingEpoch else { return }
-            var visited: Set<String> = []
-            var selected = api.final
-            while let tag = selected, !visited.contains(tag) {
-                visited.insert(tag)
-                guard let next = proxies[tag]?["now"] as? String else { break }
-                selected = next
-            }
-            if let tag = selected, let node = api.nodes[tag], node != activeNode {
+            guard revision == selectionRevision, revision.isMultiple(of: 2) else { return }
+            let snapshot = NodeSnapshot(final: api.final, proxies: proxies)
+            receivedNodes = true
+            await nodeUpdate?(snapshot)
+            guard id == generation, revision == selectionRevision else { return }
+            if let tag = snapshot.current, let node = api.nodes[tag], node != activeNode {
                 var numbers: [String: Int64] = ["node": Int64(node), "active": 1]
                 if let old = activeNode { numbers["previous"] = Int64(old) }
                 activeNode = node
@@ -272,7 +317,7 @@ actor Diagnostics {
                 guard id == generation && !Task.isCancelled else { return }
                 guard let group = api.nodes[tag], let chosen = value["now"] as? String, let node = api.nodes[chosen] else { continue }
                 if selections[group] != node {
-                    var numbers: [String: Int64] = ["group": Int64(group), "node": Int64(node), "active": visited.contains(tag) ? 1 : 0]
+                    var numbers: [String: Int64] = ["group": Int64(group), "node": Int64(node), "active": snapshot.chain.contains(tag) ? 1 : 0]
                     if let previous = selections[group] { numbers["previous"] = Int64(previous) }
                     selections[group] = node
                     await store.append(DiagnosticRecord(kind: .nodeSelection, numbers: numbers))
@@ -291,7 +336,10 @@ actor Diagnostics {
             guard id == generation && !asleep && epoch == samplingEpoch else { return }
             previousTraffic = (down, up); previousTrafficTime = now
         } catch {
-            if !Task.isCancelled && id == generation { await store.append(DiagnosticRecord(kind: .captureGap, status: .unavailable, gapReason: .poll)) }
+            if !Task.isCancelled && id == generation && revision == selectionRevision {
+                if !receivedNodes { await nodeUpdate?(nil) }
+                await store.append(DiagnosticRecord(kind: .captureGap, status: .unavailable, gapReason: .poll))
+            }
         }
         guard id == generation && !Task.isCancelled else { return }
         let counts = counters; counters = [:]
